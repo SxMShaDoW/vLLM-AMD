@@ -732,8 +732,9 @@ direct_register_custom_op("moe_mxfp4", _moe_mxfp4, fake_impl=_moe_mxfp4_fake, ta
 
 
 # ---------------------------------------------------------------------------------------------
-# NVFP4 routed experts (Inkling 2, MiniMax-M3.1): E2M1 [E][N][K/2] + FP8-E4M3FN [E][N][K/16] + f32 [E].
-NVFP4_MAX_T = int(os.environ.get("VLLM_STRIX_NVFP4_MAX_T", "64"))
+# NVFP4 routed experts (Inkling 2, MiniMax-M3.1, Qwen4): E2M1 [E][N][K/2] + FP8-E4M3FN [E][N][K/16] + f32 [E].
+# Dedup GEMV covers T <= 8 (BS=1 DFlash2/DSpark); for T > 8 (BS >= 2) moe_wmma is 1.25-4.35x faster.
+NVFP4_MAX_T = int(os.environ.get("VLLM_STRIX_NVFP4_MAX_T", "8"))
 NVFP4_WMMA = os.environ.get("VLLM_STRIX_NVFP4_WMMA", "1") == "1"
 NVFP4_DEDUP = os.environ.get("VLLM_STRIX_NVFP4_DEDUP", "1") == "1"
 

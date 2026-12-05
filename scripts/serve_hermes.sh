@@ -176,7 +176,7 @@ case "${1:-}" in
       MODEL=$QWEN4
       ARGS="--served-model-name $NAME --tokenizer $QWEN4/tokenizer-compat --trust-remote-code \
 --dtype bfloat16 --kv-cache-dtype ${QWEN4_KV_DTYPE:-bfloat16} \
---max-model-len ${QWEN4_MAXLEN:-262144} --max-num-seqs ${QWEN4_MAXSEQS:-4} --max-num-batched-tokens ${QWEN4_MNBT:-4096} \
+--max-model-len ${QWEN4_MAXLEN:-262144} --max-num-seqs ${QWEN4_MAXSEQS:-8} --max-num-batched-tokens ${QWEN4_MNBT:-4096} \
 --kv-cache-memory-bytes ${QWEN4_KV_BYTES:-34359738368} \
 --limit-mm-per-prompt '{\"image\":${QWEN4_IMAGES:-32},\"video\":0}' --mm-encoder-tp-mode data --mm-encoder-attn-backend ${QWEN4_MM_ATTN:-TRITON_ATTN} \
 --safetensors-load-strategy ${QWEN4_LOAD_STRAT:-lazy} \
@@ -206,7 +206,7 @@ case "${1:-}" in
       MODEL=$QWEN4_BF16
       ARGS="--served-model-name $NAME --tokenizer $QWEN4_BF16/tokenizer-compat --trust-remote-code \
 --dtype bfloat16 --kv-cache-dtype ${QWEN4BF16_KV_DTYPE:-bfloat16} \
---max-model-len ${QWEN4BF16_MAXLEN:-262144} --max-num-seqs ${QWEN4BF16_MAXSEQS:-4} --max-num-batched-tokens ${QWEN4BF16_MNBT:-4096} \
+--max-model-len ${QWEN4BF16_MAXLEN:-262144} --max-num-seqs ${QWEN4BF16_MAXSEQS:-8} --max-num-batched-tokens ${QWEN4BF16_MNBT:-4096} \
 --kv-cache-memory-bytes ${QWEN4BF16_KV_BYTES:-34359738368} \
 --limit-mm-per-prompt '{\"image\":${QWEN4BF16_IMAGES:-32},\"video\":0}' --mm-encoder-tp-mode data --mm-encoder-attn-backend ${QWEN4BF16_MM_ATTN:-TRITON_ATTN} \
 --safetensors-load-strategy ${QWEN4BF16_LOAD_STRAT:-lazy} \
