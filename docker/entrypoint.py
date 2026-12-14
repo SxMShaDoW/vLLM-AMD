@@ -284,6 +284,7 @@ PROFILES: dict[str, dict] = {
             "VLLM_STRIX_DS41_REPLAY": "2",
             "VLLM_STRIX_DS41_ENGRAM_DEFER": "1",
             "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "256",
+            "PYTORCH_HIP_ALLOC_CONF": "expandable_segments:True",
         },
         "args": [
             "--max-model-len", "262144",
@@ -298,6 +299,7 @@ PROFILES: dict[str, dict] = {
             "--enable-auto-tool-choice",
             "--tool-call-parser", "deepseek_v41",
             "--reasoning-parser", "deepseek_v41",
+            "--override-generation-config", '{"temperature":0.6,"top_p":0.95}',
         ],
         "spec_template": '{"method":"dspark","model":"{draft}","num_speculative_tokens":4,"enable_adaptive_verification":true}',
     },

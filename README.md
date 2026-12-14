@@ -39,6 +39,7 @@ Every checkpoint below has been run end-to-end with real weights on Strix Halo u
 
 | Model | Hugging Face Checkpoint | Quant Format | Fidelity | Params (Total / Active) | Disk Size | Topology & Context | Spec Decode |
 |---|---|---|---|---:|---:|---|---|
+| **DeepSeek-V4.1-Flash-1214** *(also `1017`)* · [setup guide](#deepseek-v41-flash-1214-setup) | [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) *(per-rank split via `tools/ds41_fetch_rank.py` + `ds41_engram_extract.py --from-hf` + `ds41_make_dspark.py`)* | Official **MXFP4** experts (`4.25 bpw`) + **MXFP8** dense/attn/DSpark (`8.03 bpw`) + **FP8/E8M0** NVMe Engram + **BF16** ViT + **INT8** `lm_head` *(~`4.4 bpw` neural avg; opt-in GPTQ INT4 dense)* | **100% Lossless** official precision *(INT8 head ppl-neutral)* | ~544B MoE (40L · 384E / top-6) + 197B Engram + ViT | **~292 GiB** RAM (`136` r0 / `156` r1) + `192 GiB` NVMe Engram (`232` / `255 GiB` disk) | TP=2 USB4 · **256K** ctx · Vision | Built-in **DSpark (`k=4`, adaptive)** |
 | **Qwen4-35B-A3B (Full BF16)** | [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | **100% Native BF16** everywhere (`strix::moe_bf16` + `moe_wmma BFMT=8`, BF16 GDN/QSA/HC/shared/PLE/`lm_head`/DFlash2/vision/KV) | **100% Lossless Native BF16** | 35B *(40L: 30 GDN + 10 QSA + 20B BF16 PLE)* / 3B | 105.8 GiB + 0.74 GiB *(split-NVMe over USB4)* | TP=2 USB4 · **256K** ctx · Vision | **DFlash2 (`block_size=8`, `norm_mean`)** *(or built-in MTP `k=5`)* |
 | **Qwen4-35B-A3B (NVFP4)** | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) *(base: [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B))* + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | **ModelOpt NVFP4** experts (W4A16, 256E / top-8) + FP8 PLE + **exact BF16** HC/shared/vision/KV/DFlash2 + INT8 `lm_head` *(opt-in `DENSE_W8=attn|1`)* | **Near-lossless W4A16** *(98.5% GSM8K, 88.3% AIME'25)* | 35B *(40L: 30 GDN + 10 QSA + PLE)* / 3B | 43.7 GiB + 0.74 GiB | TP=2 USB4 *(or TP=1)* · **256K** ctx · Vision | **DFlash2 (`block_size=8`, `norm_mean`)** *(or built-in MTP `k=5`)* |
 | **LingSante-3.1-air-VL** *(Medical VL)* | [`inclusionAI/LingSante-3.1-air-VL-MXFP4`](https://huggingface.co/inclusionAI/LingSante-3.1-air-VL-MXFP4) + opt. [`manateelazycat/LingSante-3.1-air-VL-MTP-Overlay`](https://huggingface.co/manateelazycat/LingSante-3.1-air-VL-MTP-Overlay) | **MXFP4** experts (512E / top-8, exact `swiglustep` on L35–41) + **128×128 block FP8** dense/shared + BF16 ViT/MLA/KV + INT8 `lm_head` | **Official MXFP4 + FP8** *(lossless MTP overlay)* | 125B *(42L: 35 KDA + 7 MLA + 27L ViT)* / ~6B | 64.8 GiB (+ 1.56 GiB MTP) *(split-NVMe over USB4)* | TP=2 USB4 *(or TP=1)* · **128K** ctx · Vision | **MTP Overlay (`k=2`, zero-training lossless)** *(or `k=0` base)* |
@@ -49,7 +50,6 @@ Every checkpoint below has been run end-to-end with real weights on Strix Halo u
 | **GLM-5.3 REAP25** *(Full, non-Flash)* | [`pipenetwork/GLM-5.3-REAP25-MLX-4bit`](https://huggingface.co/pipenetwork/GLM-5.3-REAP25-MLX-4bit) *(base: [`zai-org/GLM-5.3`](https://huggingface.co/zai-org/GLM-5.3))* + [`RedHatAI/GLM-5.3-speculator.dspark`](https://huggingface.co/RedHatAI/GLM-5.3-speculator.dspark) | **MLX 4-bit affine** (`g64`, zero-copy) MoE (192E / top-8 + 1 shared), dense, & `lm_head`; BF16 `embed_tokens`, `kv_b_proj`, & KV | REAP-25 pruned + MLX 4-bit | 78L · 192E / top-8 *(full GLM-5.3 REAP25)* | 295 GiB + 2.3 GiB *(split-NVMe over USB4)* | TP=2 USB4 · **64K** ctx | **Adaptive DSpark (`k=8`)** |
 | **GLM-5.3-Flash** | [`RedHatAI/GLM-5.3-Flash-NVFP4`](https://huggingface.co/RedHatAI/GLM-5.3-Flash-NVFP4) *(base: [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash))* | `compressed-tensors` **NVFP4** MoE (`swiglu_limit=10`), 128×128 FP8 MTP, BF16 dense/KV | Official vLLM recipe NVFP4 | 321B / 18B | 185 GiB | TP=2 USB4 · **128K** ctx | Built-in Layer-45 **MTP (`k=5`)** |
 | **Tencent HY4-Flash** | [`tencent/Hy4-flash-FP8`](https://huggingface.co/tencent/Hy4-flash-FP8) | **128×128 block FP8** (`E4M3FN`), BF16 KV, FP32 `lm_head` | **Lossless** (official release) | 42L · 512E / top-16 + Engram + ViT | 268 GiB | TP=2 USB4 · **64K** ctx · Vision | Built-in **DFly2 (`k=5`)** |
-| **DeepSeek-V4.1-Flash-1214** *(also `1017`)* | [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) *(per-rank split via `tools/ds41_fetch_rank.py` + `ds41_engram_extract.py --from-hf` + `ds41_make_dspark.py`)* | **MXFP4** experts + **MXFP8** dense/attn + **INT8** `lm_head` + Engram K7 + ViT *(opt-in GPTQ INT4 dense)* | **Lossless** native precision *(INT8 head ppl-neutral)* | MoE + Engram + ViT | 146 GiB (r0) / 171 GiB (r1) | TP=2 USB4 · **256K** ctx · Vision | Built-in **DSpark (`k=4`, adaptive)** |
 | **Inkling 2 Mini** | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | **NVFP4** experts (SiTU softcaps) + **MXFP8 / BF16** dense | **Lossless** (native QAT) | 26B looped MoE + ViT | 19 GiB | **Single-node TP=1** · Vision | Built-in **DSpark (`k=7`)** |
 | **Qwen3-235B-A22B (AWQ)** | [`QuantTrio/Qwen3-235B-A22B-Instruct-2507-AWQ`](https://huggingface.co/QuantTrio/Qwen3-235B-A22B-Instruct-2507-AWQ) + [`RedHatAI/...-speculator.eagle3`](https://huggingface.co/RedHatAI/Qwen3-235B-A22B-Instruct-2507-speculator.eagle3) | **AWQ INT4** (`g128`) + INT8 `lm_head` | 4-bit AWQ | 235B / 22B | ~120 GiB + 2.3 GiB | TP=2 USB4 · **256K** ctx | **EAGLE3 (`k=1`)** |
 | **Qwen3-235B-A22B (3-bit DWQ)** | [`mlx-community/Qwen3-235B-A22B-Instruct-2507-3bit-DWQ`](https://huggingface.co/mlx-community/Qwen3-235B-A22B-Instruct-2507-3bit-DWQ) *(experts over AWQ attn/dense)* + EAGLE3 | **3-bit MLX DWQ** affine experts (`NK3`) + AWQ INT4 attn/dense | Distilled 3-bit experts | 235B / 22B | ~95 GiB (hybrid) | TP=2 USB4 · **256K** ctx | **EAGLE3 (`k=1`)** |
@@ -575,15 +575,41 @@ export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256
 ```
 </details>
 
+<a id="deepseek-v41-flash-1214-setup"></a>
 <details>
-<summary><strong>6. DeepSeek-V4.1-Flash-1017</strong> (Lossless MXFP4+MXFP8, 1,140 tok/s prefill, 256K, Vision, DSpark k=4)</summary>
+<summary><strong>6. DeepSeek-V4.1-Flash-1214</strong> (Official MXFP4+MXFP8, 41–45 tok/s code/edit/JSON, 1,312 tok/s prefill, 256K, Vision, DSpark k=4)</summary>
 
+> **Model:** [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) — requires **2 × 192 GiB Gorgon Halo (`PRO 495+`)** (`~136 GiB` RAM on Node 0 / `~156 GiB` RAM on Node 1, plus `96 GiB`/node on NVMe for the FP8 Engram tables; `232 GiB` disk on Node 0 and `255 GiB` disk on Node 1, zero duplicated weight shards).
+
+**Step 1 — Stage each rank's exact weights, vision encoder, NVMe Engram tables, and DSpark draft dir** (run `--rank 0` on Node 0 and `--rank 1` on Node 1):
+```bash
+REPO="deepseek-ai/DeepSeek-V4.1-Flash-1214"
+RANK=0   # set RANK=1 on Node 1
+OUT="/path/to/models/DeepSeek-V4.1-Flash-1214-strix-r${RANK}"
+
+# 1. Per-rank MXFP4+MXFP8 weight shards + config/tokenizer metadata (downloads only this rank's half):
+python3 tools/ds41_fetch_rank.py --repo "$REPO" --rank "$RANK" --out "$OUT" --fetch-meta
+
+# 2. Vision encoder (926 MB, BF16):
+python3 tools/ds41_fetch_vision.py --repo "$REPO" --out "$OUT"
+
+# 3. Stream & verify this rank's 12 Engram heads directly from HF (96 GiB on NVMe; no GGUF required):
+python3 tools/ds41_engram_extract.py --from-hf "$REPO" --rank "$RANK" --out "$OUT" --verify
+
+# 4. Symlink both nodes to the same canonical path and build the lightweight built-in DSpark draft dir:
+ln -sfn "$OUT" /path/to/models/DeepSeek-V4.1-Flash-1214-strix
+python3 tools/ds41_make_dspark.py /path/to/models/DeepSeek-V4.1-Flash-1214-strix \
+  /path/to/models/DeepSeek-V4.1-Flash-1214-dspark
+```
+
+**Step 2 — Launch over dual-USB4 `TP=2`** (or simply run `scripts/serve_hermes.sh up ds41`):
 ```bash
 # Extra env:
 export VLLM_STRIX_W8_PAD=1
 export VLLM_STRIX_DS41_REPLAY=2
 export VLLM_STRIX_DS41_ENGRAM_DEFER=1
 export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256
+export PYTORCH_HIP_ALLOC_CONF=expandable_segments:True
 
 # Model flags:
 --served-model-name deepseek-v4.1-flash-strix \
@@ -593,7 +619,8 @@ export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256
 --safetensors-load-strategy eager \
 --attention-config '{"sparse_mla_shard_q_min_tokens":256}' \
 --enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41 \
---speculative-config '{"method":"dspark","model":"/path/to/DeepSeek-V4.1-Flash-1017-dspark","num_speculative_tokens":4,"enable_adaptive_verification":true}'
+--override-generation-config '{"temperature":0.6,"top_p":0.95}' \
+--speculative-config '{"method":"dspark","model":"/path/to/DeepSeek-V4.1-Flash-1214-dspark","num_speculative_tokens":4,"enable_adaptive_verification":true}'
 ```
 </details>
 

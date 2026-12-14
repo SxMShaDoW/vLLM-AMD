@@ -38,7 +38,7 @@ Agents must keep **RAM splitting** and **Disk storage** separate when advising o
    - **Layout C — Full Copy on Both Machines:**
      - Identical checkpoint folder at the same path on both nodes. Zero USB4 shard streaming needed at load time.
 
-> **Special Case (`DeepSeek-V4.1-Flash-1017`):** Because DeepSeek-V4.1 has a large NVMe Engram table, `tools/ds41_fetch_rank.py` can optionally pre-fetch per-rank files (`--rank 0` on Node 0, `--rank 1` on Node 1). All other models use standard Layouts A, B, or C.
+> **Special Case (`DeepSeek-V4.1-Flash-1214` / `1017`):** Because DeepSeek-V4.1 has a large NVMe Engram table (`192 GiB` total, `96 GiB`/rank), use `tools/ds41_fetch_rank.py` (`--repo deepseek-ai/DeepSeek-V4.1-Flash-1214 --rank 0|1 --fetch-meta`), `tools/ds41_fetch_vision.py`, `tools/ds41_engram_extract.py --from-hf ... --verify`, and `tools/ds41_make_dspark.py` to stage each rank's exact files (see `README.md` §6). All other models use standard Layouts A, B, or C.
 
 ---
 
@@ -58,7 +58,7 @@ Use this table to verify whether a user's requested model fits BEFORE downloadin
 | `hy4` | `tencent/Hy4-flash-FP8` | 268 GiB | No | No *(>120 GiB/node)* | **Yes** |
 | `glm53reap` | `pipenetwork/GLM-5.3-REAP25-MLX-4bit` + `RedHatAI/GLM-5.3-speculator.dspark` | 295 + 2.3 GiB | No | No *(~165 GiB/node)* | **Yes** *(7.3 GiB KV)* |
 | `ling31` | `LingSante-3.1-flash-MXFP4` + `LingSante-3.1-flash-MXFP4-DSpark` | 293 + 13 GiB | No | No *(~165 GiB/node)* | **Yes** *(8 GiB KV)* |
-| `ds41` | `deepseek-ai/DeepSeek-V4.1-Flash-1017` | ~322 GiB | No | No *(~161 GiB/node)* | **Yes** |
+| `ds41` | [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) *(official MXFP4+MXFP8 + NVMe Engram)* | ~292 GiB weights + 192 GiB Engram *(232 r0 / 255 r1 GiB disk)* | No | No *(136–156 GiB/node RAM)* | **Yes** *(262K ctx, 790K KV tok)* |
 | `kimi31reap` | `pipenetwork/Kimi-K3.1-Pro-REAP80-code-MLX-mxfp4-q6` + `Inferact/Kimi-K3.1-Pro-DSpark` | 330 + 4.7 GiB | No | No *(~178 GiB/node)* | **Yes** *(5 GiB KV)* |
 
 ---
