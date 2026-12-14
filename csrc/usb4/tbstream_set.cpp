@@ -102,18 +102,48 @@ struct alignas(64) TbStreamSet::Worker {
   Part* parts = nullptr;
   std::size_t n_parts = 0;
   int timeout_ms = 0;
+  std::atomic<bool>* peer_abort = nullptr;
   std::string err;
   std::uint64_t polls = 0;
   std::thread th;
 };
 
+void TbStreamSet::init_tunables(std::size_t n_streams) {
+  const int mp = env_int("VLLM_STRIX_USB4_MIN_PART", 8192);
+  if (mp < 64) throw std::invalid_argument("strix_usb4: VLLM_STRIX_USB4_MIN_PART must be >= 64");
+  min_part = static_cast<std::size_t>(mp);  // measured: 8 KiB parts give the lowest small-message latency
+  spin_us = env_int("VLLM_STRIX_USB4_SPIN_US", 2000);
+  if (spin_us < 0) throw std::invalid_argument("strix_usb4: VLLM_STRIX_USB4_SPIN_US must be >= 0");
+  crc = env_int("VLLM_STRIX_USB4_CRC", 0) != 0;
+  const int tm = env_int("VLLM_STRIX_USB4_THREAD_MIN", 32768);
+  if (tm < 0) throw std::invalid_argument("strix_usb4: VLLM_STRIX_USB4_THREAD_MIN must be >= 0");
+  thread_min = static_cast<std::size_t>(tm);
+
+  weights.assign(n_streams, 1u);
+  if (const char* ws = std::getenv("VLLM_STRIX_USB4_WEIGHTS"); ws && *ws) {
+    std::vector<std::uint32_t> parsed;
+    const char* p = ws;
+    while (*p) {
+      char* end = nullptr;
+      const long v = std::strtol(p, &end, 10);
+      if (end == p || v <= 0 || v > 1000)
+        throw std::invalid_argument(std::string("strix_usb4: invalid VLLM_STRIX_USB4_WEIGHTS: ") + ws);
+      parsed.push_back(static_cast<std::uint32_t>(v));
+      if (*end == ',') ++end;
+      else if (*end != '\0')
+        throw std::invalid_argument(std::string("strix_usb4: invalid VLLM_STRIX_USB4_WEIGHTS: ") + ws);
+      p = end;
+    }
+    if (parsed.size() != n_streams)
+      throw std::invalid_argument("strix_usb4: VLLM_STRIX_USB4_WEIGHTS length must match stream count");
+    weights = std::move(parsed);
+  }
+}
+
 TbStreamSet::TbStreamSet(std::vector<std::string> paths, int rank, int open_timeout_ms)
     : paths_(std::move(paths)), rank_(rank) {
   if (paths_.empty()) throw std::invalid_argument("strix_usb4: no tbstream devices given");
-  min_part = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_MIN_PART", 8192));  // measured: 8 KiB parts give the lowest small-message latency
-  spin_us = env_int("VLLM_STRIX_USB4_SPIN_US", 2000);
-  crc = env_int("VLLM_STRIX_USB4_CRC", 0) != 0;
-  thread_min = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_THREAD_MIN", 32768));
+  init_tunables(paths_.size());
   const auto deadline = Clock::now() + std::chrono::milliseconds(open_timeout_ms);
   for (const auto& path : paths_) {
     int fd = -1;
@@ -136,10 +166,8 @@ TbStreamSet::TbStreamSet(std::vector<std::string> paths, int rank, int open_time
 }
 
 TbStreamSet::TbStreamSet(std::vector<int> fds, int rank) : fds_(std::move(fds)), opened_(fds_.size()), rank_(rank) {
-  min_part = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_MIN_PART", 8192));  // measured: 8 KiB parts give the lowest small-message latency
-  spin_us = env_int("VLLM_STRIX_USB4_SPIN_US", 2000);
-  crc = env_int("VLLM_STRIX_USB4_CRC", 0) != 0;
-  thread_min = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_THREAD_MIN", 32768));
+  if (fds_.empty()) throw std::invalid_argument("strix_usb4: no tbstream fds given");
+  init_tunables(fds_.size());
   for (std::size_t i = 0; i < fds_.size(); ++i) {
     paths_.push_back("fd" + std::to_string(fds_[i]));
     ::fcntl(fds_[i], F_SETFL, ::fcntl(fds_[i], F_GETFL) | O_NONBLOCK);
@@ -174,7 +202,7 @@ void TbStreamSet::ensure_workers(std::size_t count) {
         }
         wp->err.clear();
         wp->polls = 0;
-        run_range(wp->parts, wp->n_parts, wp->timeout_ms, wp->err, wp->polls);
+        run_range(wp->parts, wp->n_parts, wp->timeout_ms, wp->err, wp->polls, wp->peer_abort);
         last = seq;
         wp->done_seq.store(seq, std::memory_order_release);
         last_work = Clock::now();
@@ -252,16 +280,44 @@ std::string TbStreamSet::pair(std::uint64_t nonce, int timeout_ms) {
 
 // Split `bytes` over the streams: parts of at least min_part bytes (64-byte aligned), placed on
 // consecutive streams starting at a seq-rotated stream so small messages spread across cables.
+// When all streams are active and non-uniform weights are configured (VLLM_STRIX_USB4_WEIGHTS),
+// distribute proportionally in rank-0 canonical stream order.
 void TbStreamSet::plan(std::size_t bytes, std::uint64_t seq,
                        std::vector<std::pair<std::size_t, std::size_t>>& out) const {
   out.clear();
   const std::size_t n = fds_.size();
-  std::size_t parts = std::max<std::size_t>(1, std::min(n, (bytes + min_part - 1) / std::max<std::size_t>(min_part, 1)));
-  std::size_t chunk = ((bytes + parts - 1) / parts + 63) & ~std::size_t{63};
+  const std::size_t parts =
+      std::max<std::size_t>(1, std::min(n, (bytes + min_part - 1) / std::max<std::size_t>(min_part, 1)));
+  bool weighted = (parts == n && weights.size() == n);
+  if (weighted) {
+    weighted = std::any_of(weights.begin(), weights.end(), [&](std::uint32_t w) { return w != weights[0]; });
+  }
+  if (weighted && bytes >= 64 * n) {
+    std::uint64_t total_w = 0;
+    for (std::uint32_t w : weights) total_w += w;
+    std::size_t off = 0;
+    for (std::size_t p = 0; p < n; ++p) {
+      std::size_t len = 0;
+      if (p + 1 == n) {
+        len = bytes - off;
+      } else {
+        const std::size_t rem_streams = n - 1 - p;
+        const std::size_t max_len = bytes - off - rem_streams * 64;
+        len = static_cast<std::size_t>((static_cast<__uint128_t>(bytes) * weights[p]) / total_w);
+        len = (len + 32) & ~std::size_t{63};
+        len = std::clamp<std::size_t>(len, 64, max_len);
+      }
+      out.emplace_back(p, len);
+      off += len;
+    }
+    return;
+  }
+  const std::size_t chunk = ((bytes + parts - 1) / parts + 63) & ~std::size_t{63};
   const std::size_t first = parts == n ? 0 : static_cast<std::size_t>(seq % n);
   std::size_t off = 0;
   for (std::size_t p = 0; p < parts; ++p) {
     const std::size_t len = std::min(chunk, bytes - off);
+    if (len == 0) break;
     out.emplace_back((first + p) % n, len);
     off += len;
   }
@@ -296,17 +352,19 @@ bool TbStreamSet::exchange(const void* tx, void* rx, std::size_t bytes, std::uin
   if (bytes >= thread_min && layout.size() > 1) {
     const std::size_t groups = layout.size();
     ensure_workers(groups - 1);
+    std::atomic<bool> sibling_failed{false};
     const std::uint64_t gen = ++worker_gen_;
     for (std::size_t g = 1; g < groups; ++g) {
       Worker* w = workers_[g - 1].get();
       w->parts = parts.data() + 2 * g;
       w->n_parts = 2;
       w->timeout_ms = timeout_ms;
+      w->peer_abort = &sibling_failed;
       w->job_seq.store(gen, std::memory_order_release);
     }
     std::string err0;
     std::uint64_t polls0 = 0;
-    run_range(parts.data(), 2, timeout_ms, err0, polls0);
+    run_range(parts.data(), 2, timeout_ms, err0, polls0, &sibling_failed);
     stats_.polls += polls0;
     if (!err0.empty() && error_.empty()) error_ = err0;
     for (std::size_t g = 1; g < groups; ++g) {
@@ -434,12 +492,20 @@ bool TbStreamSet::run(std::vector<Part>& parts, int timeout_ms) {
 }
 
 bool TbStreamSet::run_range(Part* parts_begin, std::size_t n_parts, int timeout_ms, std::string& err,
-                            std::uint64_t& polls) const {
+                            std::uint64_t& polls, std::atomic<bool>* peer_abort) const {
   auto last_progress = Clock::now();
   const auto spin = std::chrono::microseconds(spin_us);
   const auto timeout = std::chrono::milliseconds(timeout_ms);
   std::vector<pollfd> pfds;
+  auto fail_out = [&](std::string msg) {
+    err = std::move(msg);
+    if (peer_abort) peer_abort->store(true, std::memory_order_relaxed);
+    return false;
+  };
   for (;;) {
+    if (peer_abort && peer_abort->load(std::memory_order_relaxed)) {
+      return false;  // sibling stream already recorded the root cause
+    }
     bool all_done = true;
     bool progressed = false;
     for (std::size_t pi = 0; pi < n_parts; ++pi) {
@@ -461,13 +527,11 @@ bool TbStreamSet::run_range(Part* parts_begin, std::size_t n_parts, int timeout_
           continue;
         }
         if (r == 0 && !p.sending) {
-          err = "peer closed the stream";
-          return false;
+          return fail_out("peer closed the stream");
         }
         if (r < 0 && errno == EINTR) continue;
         if (r < 0 && (errno == EAGAIN || errno == ENOBUFS)) break;
-        err = std::string(p.sending ? "write: " : "read: ") + std::strerror(r < 0 ? errno : EIO);
-        return false;
+        return fail_out(std::string(p.sending ? "write: " : "read: ") + std::strerror(r < 0 ? errno : EIO));
       }
       if (!p.finished()) all_done = false;
     }
@@ -478,8 +542,7 @@ bool TbStreamSet::run_range(Part* parts_begin, std::size_t n_parts, int timeout_
       continue;
     }
     if (now - last_progress > timeout) {
-      err = "no progress within " + std::to_string(timeout_ms) + " ms";
-      return false;
+      return fail_out("no progress within " + std::to_string(timeout_ms) + " ms");
     }
     if (now - last_progress < spin) continue;
     pfds.clear();
@@ -490,8 +553,7 @@ bool TbStreamSet::run_range(Part* parts_begin, std::size_t n_parts, int timeout_
     ++polls;
     const int pr = ::poll(pfds.data(), pfds.size(), 1);
     if (pr < 0 && errno != EINTR) {
-      err = std::string("poll: ") + std::strerror(errno);
-      return false;
+      return fail_out(std::string("poll: ") + std::strerror(errno));
     }
     // POLLERR is also what busy_poll mode always reports; the next read/write tells the truth.
   }

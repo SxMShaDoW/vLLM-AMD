@@ -714,6 +714,50 @@ void bind(py::module_& m) {
     p.part_l = P<float>(part_l);
     qsa_sparse_gqa_bf16(p, S(stream));
   });
+  m.def(
+      "moe_w4a4_encode_mxfp4",
+      [](std::uintptr_t W, std::uintptr_t S_ptr, std::uintptr_t w_codes, std::uintptr_t w_steps,
+         int E, int N, int K_real, std::uintptr_t stream) {
+        moe_w4a4_encode_mxfp4(P<const std::uint8_t>(W), P<const std::uint8_t>(S_ptr),
+                              P<std::uint8_t>(w_codes), P<float>(w_steps), E, N, K_real, S(stream));
+      },
+      "Stream-encode MXFP4 expert weights to rotated IU4 fragment layout + block steps (Strix Engine).");
+  m.def(
+      "moe_w4a4_quantise_bf16",
+      [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t codes, std::uintptr_t u_out,
+         std::uintptr_t base_out, int rows, int K_real, std::uintptr_t stream) {
+        moe_w4a4_quantise_bf16(P<const std::uint16_t>(x), x_stride, P<std::uint8_t>(codes),
+                               P<std::uint32_t>(u_out), P<float>(base_out), rows, K_real, S(stream));
+      },
+      "Rotated block-128 Hadamard A4 quantization of BF16 rows (Strix Engine dense-iu4a4-rot-v1).");
+  m.def(
+      "moe_w4a4_mxfp4",
+      [](std::uintptr_t a_codes, std::uintptr_t a_u, std::uintptr_t a_base,
+         std::uintptr_t sorted_ids, std::uintptr_t expert_ids, std::uintptr_t ntp,
+         int em_blocks, int num_valid, int a_div,
+         std::uintptr_t w_codes, std::uintptr_t w_steps, std::uintptr_t topk_w,
+         std::uintptr_t C, std::int64_t c_stride, int N, int K, int bm, std::uintptr_t stream) {
+        MoeW4A4 p;
+        p.a_codes = P<const std::uint8_t>(a_codes);
+        p.a_u = P<const std::uint32_t>(a_u);
+        p.a_base = P<const float>(a_base);
+        p.sorted_ids = P<const std::int32_t>(sorted_ids);
+        p.expert_ids = P<const std::int32_t>(expert_ids);
+        p.ntp = P<const std::int32_t>(ntp);
+        p.em_blocks = em_blocks;
+        p.num_valid = num_valid;
+        p.a_div = a_div;
+        p.w_codes = P<const std::uint8_t>(w_codes);
+        p.w_steps = P<const float>(w_steps);
+        p.topk_w = P<const float>(topk_w);
+        p.C = P<std::uint16_t>(C);
+        p.c_stride = c_stride;
+        p.N = N;
+        p.K = K;
+        p.bm = bm;
+        moe_w4a4_mxfp4(p, S(stream));
+      },
+      "Rotated W4A4 (IU4 x IU4 WMMA) grouped MXFP4 MoE prefill (derived from Strix Engine / Kirei).");
 }
 
 }  // namespace strix_kernels

@@ -3,16 +3,19 @@
 # Preflight diagnostic for AMD Strix Halo / Gorgon Halo (gfx1151) + dual-USB4 TP=2.
 #
 # Usage:
-#   ./scripts/strix_doctor.sh                 # check this machine
-#   ./scripts/strix_doctor.sh --peer 192.168.68.67  # also test LAN reachability to peer
+#   ./scripts/strix_doctor.sh                         # check this machine
+#   ./scripts/strix_doctor.sh --peer 192.168.68.67    # also test LAN reachability to peer
+#   ./scripts/strix_doctor.sh --no-peer               # skip USB4 netdev ICMP echo probes
 set -euo pipefail
 
 PEER_IP=""
+PROBE_USB4_PEER=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --peer) PEER_IP="$2"; shift 2 ;;
+    --no-peer) PROBE_USB4_PEER=0; shift ;;
     -h|--help)
-      sed -n '3,7p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '3,8p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -91,6 +94,82 @@ elif [ "${#TBDEVS[@]}" -ge 2 ]; then
   warn "Only ${#TBDEVS[@]} USB4 streams found (${TBDEVS[*]}): single-cable TP=2 works; plug 2nd USB4 cable for 4-stream speed"
 else
   warn "No /dev/tbstream* devices found (fine for single-node TP=1; for dual-USB4 TP=2 run: sudo ./scripts/usb4_setup.sh --install-service)"
+fi
+
+# 4a. Physical cable -> /dev/tbstream* topology from configfs (verifies both cables carry streams)
+if [ -d /sys/kernel/config/thunderbolt/stream ]; then
+  CABLE_SUMMARY=""
+  CABLE_COUNT=0
+  for cable_dir in /sys/kernel/config/thunderbolt/stream/*; do
+    [ -d "$cable_dir" ] || continue
+    cname=$(basename "$cable_dir")
+    idxs=""
+    for ch_dir in "$cable_dir"/*; do
+      [ -r "$ch_dir/index" ] || continue
+      idx=$(cat "$ch_dir/index" 2>/dev/null || true)
+      [ -n "$idx" ] && idxs="${idxs:+$idxs,}tbstream${idx}"
+    done
+    if [ -n "$idxs" ]; then
+      CABLE_COUNT=$((CABLE_COUNT + 1))
+      CABLE_SUMMARY="${CABLE_SUMMARY:+$CABLE_SUMMARY; }${cname}=[${idxs}]"
+    fi
+  done
+  if [ "$CABLE_COUNT" -ge 2 ]; then
+    ok "USB4 stream cable topology (${CABLE_COUNT} cables): ${CABLE_SUMMARY}"
+  elif [ "$CABLE_COUNT" -eq 1 ]; then
+    warn "Only 1 physical USB4 cable has active streams: ${CABLE_SUMMARY}"
+  fi
+fi
+
+# 4b. USB4 thunderbolt* netdev RX error rate (>0.1% WARN) & one-way-dead ARP-without-ICMP check (Kirei #1560)
+shopt -s nullglob
+TBNETS=(/sys/class/net/thunderbolt*)
+shopt -u nullglob
+for ndir in "${TBNETS[@]}"; do
+  dev=$(basename "$ndir")
+  carrier=$(cat "$ndir/carrier" 2>/dev/null || echo 0)
+  rx_pkts=$(cat "$ndir/statistics/rx_packets" 2>/dev/null || echo 0)
+  rx_errs=$(cat "$ndir/statistics/rx_errors" 2>/dev/null || echo 0)
+  rx_drop=$(cat "$ndir/statistics/rx_dropped" 2>/dev/null || echo 0)
+  rx_len=$(cat "$ndir/statistics/rx_length_errors" 2>/dev/null || echo 0)
+  if [ "$carrier" != "1" ]; then
+    warn "USB4 netdev ${dev}: no carrier"
+    continue
+  fi
+  if [ "$rx_pkts" -eq 0 ]; then
+    ok "USB4 netdev ${dev}: carrier up (0 frames received yet)"
+  elif [ $((rx_errs * 1000)) -gt "$rx_pkts" ]; then
+    pct=$(awk -v e="$rx_errs" -v p="$rx_pkts" 'BEGIN { printf "%.2f", (100.0 * e) / p }')
+    warn "USB4 netdev ${dev}: ${rx_errs}/${rx_pkts} rx_errors (${pct}% > 0.1%, dropped=${rx_drop}, len_err=${rx_len}) — marginal cable or retimer"
+  else
+    pct=$(awk -v e="$rx_errs" -v p="$rx_pkts" 'BEGIN { printf "%.3f", (100.0 * e) / p }')
+    ok "USB4 netdev ${dev}: ${rx_errs}/${rx_pkts} rx_errors (${pct}%, dropped=${rx_drop}, len_err=${rx_len})"
+  fi
+  if [ "$PROBE_USB4_PEER" -eq 1 ] && command -v ip >/dev/null 2>&1 && command -v ping >/dev/null 2>&1; then
+    while read -r neigh_ip; do
+      [ -n "$neigh_ip" ] || continue
+      recvd=$(ping -n -q -c 3 -W 1 -I "$dev" "$neigh_ip" 2>/dev/null | awk -F',' '/packets transmitted/ { gsub(/[^0-9]/, "", $2); print $2 }' || echo 0)
+      recvd=${recvd:-0}
+      if [ "$recvd" -eq 0 ]; then
+        fail "USB4 netdev ${dev}: ARP neighbour ${neigh_ip} returned 0/3 echo replies (one-way-dead link — re-seat/reset cable before launch)"
+      else
+        ok "USB4 netdev ${dev}: ARP neighbour ${neigh_ip} echo ${recvd}/3 OK"
+      fi
+    done < <(ip -4 neigh show dev "$dev" 2>/dev/null | awk '/\<(REACHABLE|STALE|DELAY|PROBE|PERMANENT)\>/ { print $1 }')
+  fi
+done
+
+# 4c. USB4 NHI PCI runtime PM check (auto-suspend can trigger mid-run RX CRC errors on AMD v1 NHI)
+nhi_auto=()
+for nhi in /sys/bus/pci/drivers/thunderbolt/0000:*; do
+  [ -f "$nhi/power/control" ] || continue
+  pc=$(cat "$nhi/power/control" 2>/dev/null || echo "")
+  [ "$pc" != "on" ] && nhi_auto+=("$(basename "$nhi")=$pc")
+done
+if [ "${#nhi_auto[@]}" -gt 0 ]; then
+  warn "USB4 NHI runtime PM is not 'on' (${nhi_auto[*]}) — set power/control=on to avoid mid-run RX CRC errors"
+elif [ -d /sys/bus/pci/drivers/thunderbolt ]; then
+  ok "USB4 NHI PCI runtime PM disabled (power/control=on)"
 fi
 
 # 5. Host firewall status for TCP 29500-29501

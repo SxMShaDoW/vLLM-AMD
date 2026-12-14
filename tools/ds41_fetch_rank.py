@@ -46,7 +46,9 @@ def _token():
 class Remote:
     """Range reads from the repo's shards; resolves each shard's CDN URL once and refreshes it on expiry."""
 
-    def __init__(self):
+    def __init__(self, repo=REPO, rev=REV):
+        self.repo = repo
+        self.rev = rev
         tok = _token()
         self.auth = {"Authorization": f"Bearer {tok}"} if tok else {}
         self.cdn = {}
@@ -61,7 +63,7 @@ class Remote:
         with self.lock:
             if shard in self.cdn and not refresh:
                 return self.cdn[shard]
-        u = f"https://huggingface.co/{REPO}/resolve/{REV}/{shard}"
+        u = f"https://huggingface.co/{self.repo}/resolve/{self.rev}/{shard}"
         r = self._sess().get(u, headers={**self.auth, "Range": "bytes=0-0"}, allow_redirects=False, timeout=60)
         loc = r.headers.get("Location") if r.status_code in (301, 302, 307, 308) else u
         if loc.startswith("/"):
@@ -69,6 +71,27 @@ class Remote:
         with self.lock:
             self.cdn[shard] = loc
         return loc
+
+    def get_file(self, path):
+        u = f"https://huggingface.co/{self.repo}/resolve/{self.rev}/{path}"
+        for attempt in range(8):
+            try:
+                r = self._sess().get(u, headers=self.auth, timeout=180)
+                if r.status_code == 200:
+                    return r.content
+                err = f"HTTP {r.status_code}"
+            except requests.RequestException as e:
+                err = repr(e)
+            time.sleep(min(60, 2 ** attempt))
+        raise RuntimeError(f"{path}: {err}")
+
+    def _reset_sess(self):
+        if hasattr(_tls, "s"):
+            try:
+                _tls.s.close()
+            except Exception:
+                pass
+            delattr(_tls, "s")
 
     def read(self, shard, start, end):  # [start, end)
         n = end - start
@@ -78,13 +101,15 @@ class Remote:
                 hdr = {"Range": f"bytes={start}-{end - 1}"}
                 if url.startswith("https://huggingface.co"):
                     hdr.update(self.auth)
-                r = self._sess().get(url, headers=hdr, timeout=300)
+                r = self._sess().get(url, headers=hdr, timeout=(15, 30))
                 if r.status_code == 206 and len(r.content) == n:
                     return r.content
                 err = f"HTTP {r.status_code} len {len(r.content)} want {n}"
+                self._reset_sess()
             except requests.RequestException as e:
                 err = repr(e)
-            time.sleep(min(60, 2 ** attempt))
+                self._reset_sess()
+            time.sleep(min(30, 2 ** attempt))
         raise RuntimeError(f"{shard} [{start},{end}): {err}")
 
 
@@ -178,17 +203,37 @@ def write_safetensors(path, items, blobs, meta):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--repo", default=REPO)
+    ap.add_argument("--rev", default=REV)
     ap.add_argument("--rank", type=int, required=True, choices=(0, 1))
     ap.add_argument("--rows0", type=int, default=1056)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--index", default=os.path.expanduser("~/models/DeepSeek-V4.1-Flash-1017-vllm/model.safetensors.index.json"))
+    ap.add_argument("--index", default="")
+    ap.add_argument("--fetch-meta", action="store_true",
+                    help="also download config.json, tokenizer files, chat_template.jinja, and encoding/ into --out")
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     assert a.rows0 % 32 == 0 and 0 < a.rows0 < INTER
     os.makedirs(a.out, exist_ok=True)
-    wmap = json.load(open(a.index))["weight_map"]
-    remote = Remote()
+    remote = Remote(a.repo, a.rev)
+    if a.fetch_meta:
+        for rel in ("config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
+                    "encoding/README.md", "encoding/encoding.py"):
+            dst = os.path.join(a.out, rel)
+            if not os.path.exists(dst):
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with open(dst, "wb") as f:
+                    f.write(remote.get_file(rel))
+    index_path = a.index
+    if index_path and os.path.exists(index_path):
+        wmap = json.load(open(index_path))["weight_map"]
+    else:
+        src_idx = os.path.join(a.out, "src_model.safetensors.index.json")
+        if not os.path.exists(src_idx):
+            with open(src_idx, "wb") as f:
+                f.write(remote.get_file("model.safetensors.index.json"))
+        wmap = json.load(open(src_idx))["weight_map"]
     hdrs = headers(remote, sorted(set(wmap.values())), os.path.join(a.out, "src_headers.json"))
     items = plan(hdrs, wmap, a.rank, a.rows0)
 
@@ -208,8 +253,8 @@ def main():
     if a.dry_run:
         return
 
-    meta = {"format": "pt", "strix_rank": str(a.rank), "strix_rows0": str(a.rows0), "source_rev": REV}
-    json.dump({"repo": REPO, "revision": REV, "rank": a.rank, "rows0": a.rows0, "inter": INTER,
+    meta = {"format": "pt", "strix_rank": str(a.rank), "strix_rows0": str(a.rows0), "source_rev": a.rev}
+    json.dump({"repo": a.repo, "revision": a.rev, "rank": a.rank, "rows0": a.rows0, "inter": INTER,
                "expert_rows": [0, a.rows0] if a.rank == 0 else [a.rows0, INTER], "files": len(groups)},
               open(os.path.join(a.out, "strix_shard.json"), "w"), indent=1)
     sums_path = os.path.join(a.out, "SHA256SUMS")

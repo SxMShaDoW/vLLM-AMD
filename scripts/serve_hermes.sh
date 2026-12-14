@@ -4,15 +4,15 @@
 # OpenAI API on 127.0.0.1:8080 (the port hermes-model-tunnel forwards to amd-halo:18090), 262K context,
 # prefix caching, Qwen3 tool calls, EAGLE3 k=1. Production Inkling must be down (held by the
 # inkling-pair-abl 99-hold drop-in while this runs).
-#   serve_hermes.sh up [w4|dwq|ds41|hy4|glm53|glm53reap|qwen38|qwen4|qwen4bf16|ernie55|ling31|ling31air|kimi31reap]
+#   serve_hermes.sh up [w4|dwq|ds41|ds41-1214|hy4|glm53|glm53reap|qwen38|qwen4|qwen4bf16|qwen4abl|ernie55|ling31|ling31air|kimi31reap]
 #   serve_hermes.sh down
 set -uo pipefail
 cd /home/caf/vllm-strix
 AWQ=/home/caf/models/Qwen3-235B-A22B-Instruct-2507-AWQ
 DWQ=/home/caf/models/Qwen3-235B-A22B-Instruct-2507-3bit-DWQ
 EAGLE=/home/caf/models/Qwen3-235B-A22B-Instruct-2507-eagle3
-DS41=/home/caf/models/DeepSeek-V4.1-Flash-1017-strix
-DS41_DSPARK=/home/caf/models/DeepSeek-V4.1-Flash-1017-dspark
+DS41=/home/caf/models/DeepSeek-V4.1-Flash-1214-strix
+DS41_DSPARK=/home/caf/models/DeepSeek-V4.1-Flash-1214-dspark
 HY4=/home/caf/models/Hy4-flash-FP8
 GLM53=/home/caf/models/GLM-5.3-Flash-NVFP4
 GLM53REAP=/home/caf/models/GLM-5.3-REAP25-MLX-4bit
@@ -20,6 +20,7 @@ GLM53REAP_DSPARK=/home/caf/models/GLM-5.3-DSpark
 QWEN38=/home/caf/models/Qwen3.8-Flash-Next-FP8
 QWEN4=/home/caf/models/Qwen4-35B-A3B-NVFP4
 QWEN4_BF16=/home/caf/models/Qwen4-35B-A3B
+QWEN4_OBL=/home/caf/models/Qwen4-35B-A3B-OBLITERATED
 QWEN4_DFLASH2=/home/caf/models/Qwen4-35B-A3B-Dflash2
 ERNIE55=/home/caf/models/ERNIE-5.5-Flash-Preview
 LING31=/home/caf/models/LingSante-3.1-flash-MXFP4
@@ -39,8 +40,9 @@ case "${1:-}" in
     variant=${2:-w4}
     systemctl --user is-active -q inkling-pair-abl && { log "inkling-pair-abl is running; stop it first"; exit 1; }
     export PORT=8080 TAG=serve LOGDIR VLLM_STRIX_LOAD_CLONE=1
-    if [ "$variant" = ds41 ]; then
+    if [ "$variant" = ds41 ] || [ "$variant" = ds41-1214 ]; then
       NAME=deepseek-v4.1-flash-strix
+      export VPY=${DS41_VPY:-/home/caf/vllm-main-venv/bin/python}
       SPEC_K=${DS41_SPEC_K:-4}
       # decoder SWA bounded replay incl. attention side (layers 21-39 prefill only the last 128 tokens): ~1.8x prefill
       export VLLM_STRIX_DS41_REPLAY=${DS41_REPLAY:-2}
@@ -176,7 +178,7 @@ case "${1:-}" in
       MODEL=$QWEN4
       ARGS="--served-model-name $NAME --tokenizer $QWEN4/tokenizer-compat --trust-remote-code \
 --dtype bfloat16 --kv-cache-dtype ${QWEN4_KV_DTYPE:-bfloat16} \
---max-model-len ${QWEN4_MAXLEN:-262144} --max-num-seqs ${QWEN4_MAXSEQS:-8} --max-num-batched-tokens ${QWEN4_MNBT:-4096} \
+--max-model-len ${QWEN4_MAXLEN:-1048576} --max-num-seqs ${QWEN4_MAXSEQS:-8} --max-num-batched-tokens ${QWEN4_MNBT:-4096} \
 --kv-cache-memory-bytes ${QWEN4_KV_BYTES:-34359738368} \
 --limit-mm-per-prompt '{\"image\":${QWEN4_IMAGES:-32},\"video\":0}' --mm-encoder-tp-mode data --mm-encoder-attn-backend ${QWEN4_MM_ATTN:-TRITON_ATTN} \
 --safetensors-load-strategy ${QWEN4_LOAD_STRAT:-lazy} \
@@ -190,8 +192,16 @@ case "${1:-}" in
       fi
       [ -n "${QWEN4_PROF_DIR:-}" ] && ARGS="$ARGS --profiler-config '{\"profiler\":\"torch\",\"torch_profiler_dir\":\"$QWEN4_PROF_DIR\",\"torch_profiler_with_stack\":false,\"torch_profiler_activities\":[\"CUDA\"]}'"
       [ -n "${QWEN4_EXTRA_ARGS:-}" ] && ARGS="$ARGS $QWEN4_EXTRA_ARGS"
-    elif [ "$variant" = qwen4bf16 ]; then
-      NAME=${QWEN4BF16_NAME:-qwen4-35b-a3b-strix}
+    elif [ "$variant" = qwen4bf16 ] || [ "$variant" = qwen4abl ]; then
+      if [ "$variant" = qwen4abl ]; then
+        NAME=${QWEN4ABL_NAME:-qwen4-35b-a3b-obliterated-strix}
+        SERVED_NAMES="$NAME qwen4-35b-a3b-strix"
+        MODEL=$QWEN4_OBL
+      else
+        NAME=${QWEN4BF16_NAME:-qwen4-35b-a3b-strix}
+        SERVED_NAMES="$NAME"
+        MODEL=$QWEN4_BF16
+      fi
       export VPY=/home/caf/vllm-main-venv/bin/python
       export VLLM_STRIX_USB4_LOAD=${QWEN4BF16_USB4_LOAD:-1}
       export VLLM_STRIX_LOAD_CLONE=0
@@ -203,13 +213,13 @@ case "${1:-}" in
       # Default '0': 100% lossless bit-exact padded BF16 across all weights (MoE, GDN/QSA, HC, shared, PLE, lm_head, DFlash2, KV).
       export VLLM_STRIX_QWEN4_DENSE_W8=${QWEN4BF16_DENSE_W8:-0}
       export PYTORCH_HIP_ALLOC_CONF=${QWEN4BF16_HIP_ALLOC_CONF:-expandable_segments:True}
-      MODEL=$QWEN4_BF16
-      ARGS="--served-model-name $NAME --tokenizer $QWEN4_BF16/tokenizer-compat --trust-remote-code \
+      ARGS="--served-model-name $SERVED_NAMES --tokenizer $MODEL/tokenizer-compat --trust-remote-code \
 --dtype bfloat16 --kv-cache-dtype ${QWEN4BF16_KV_DTYPE:-bfloat16} \
---max-model-len ${QWEN4BF16_MAXLEN:-262144} --max-num-seqs ${QWEN4BF16_MAXSEQS:-8} --max-num-batched-tokens ${QWEN4BF16_MNBT:-4096} \
+--max-model-len ${QWEN4BF16_MAXLEN:-1048576} --max-num-seqs ${QWEN4BF16_MAXSEQS:-8} --max-num-batched-tokens ${QWEN4BF16_MNBT:-4096} \
 --kv-cache-memory-bytes ${QWEN4BF16_KV_BYTES:-34359738368} \
 --limit-mm-per-prompt '{\"image\":${QWEN4BF16_IMAGES:-32},\"video\":0}' --mm-encoder-tp-mode data --mm-encoder-attn-backend ${QWEN4BF16_MM_ATTN:-TRITON_ATTN} \
 --safetensors-load-strategy ${QWEN4BF16_LOAD_STRAT:-lazy} \
+--default-chat-template-kwargs '{\"reasoning_effort\":\"${QWEN4BF16_EFFORT:-off}\"}' \
 --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3 --distributed-timeout-seconds 7200"
       QWEN4BF16_SPEC=${QWEN4BF16_SPEC:-dflash}
       QWEN4BF16_SPEC_K=${QWEN4BF16_SPEC_K:-7}
@@ -374,7 +384,7 @@ case "${1:-}" in
     scripts/strix_pair.sh up $MODEL $ARGS
     # memory watchdog while loading (a load once grew GPU memory until the OOM killer hit Firefox)
     min_mem=30
-    [ "$variant" = ds41 ] || [ "$variant" = hy4 ] || [ "$variant" = ling31 ] && min_mem=${LING31_MIN_MEM:-12}
+    [ "$variant" = ds41 ] || [ "$variant" = ds41-1214 ] || [ "$variant" = hy4 ] || [ "$variant" = ling31 ] && min_mem=${DS41_MIN_MEM:-${LING31_MIN_MEM:-12}}
     [ "$variant" = glm53reap ] && min_mem=${GLM53REAP_MIN_MEM:-4}
     [ "$variant" = kimi31reap ] && min_mem=${KIMI31REAP_MIN_MEM:-8}
     for i in $(seq 3600); do
@@ -396,5 +406,5 @@ case "${1:-}" in
     TAG=serve LOGDIR=$LOGDIR scripts/strix_pair.sh down
     log "stopped"
     ;;
-  *) echo "usage: $0 up [w4|dwq|ds41|hy4|glm53|glm53reap|qwen38|qwen4|qwen4bf16|ernie55|ling31|ling31air|kimi31reap] | down"; exit 2 ;;
+  *) echo "usage: $0 up [w4|dwq|ds41|ds41-1214|hy4|glm53|glm53reap|qwen38|qwen4|qwen4bf16|qwen4abl|ernie55|ling31|ling31air|kimi31reap] | down"; exit 2 ;;
 esac

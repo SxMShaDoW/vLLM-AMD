@@ -477,6 +477,62 @@ def moe_wmma_cfg(T: int, top_k: int, num_experts: int, kgran: int) -> int:
     return 0  # K only a multiple of 32: 64x128x32 measured best for MXFP4 at 2K and 8K (12.6 TF vs 10.8 cfg 3)
 
 
+# Opt-in rotated W4A4 (IU4xIU4 WMMA) MXFP4 MoE prefill (derived from Strix Engine / Kirei, Apache-2.0):
+#   0 / off (default): exact BF16 WMMA (moe_wmma)
+#   gate_up: W4A4 for gate_up + exact BF16 WMMA for down (matches Kirei #1548 L:down fallback)
+#   1 / all: W4A4 for both gate_up and down
+MOE_W4A4 = os.environ.get("VLLM_STRIX_MOE_W4A4", "0").strip().lower()
+MOE_W4A4_MIN_T = int(os.environ.get("VLLM_STRIX_MOE_W4A4_MIN_T", "256"))
+MOE_W4A4_CACHE = os.environ.get("VLLM_STRIX_MOE_W4A4_CACHE", "0") == "1"
+_w4a4_w_scratch: dict[tuple[torch.device, int], torch.Tensor] = {}
+_w4a4_w_cache: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _w4a4_get_weight_scratch(code_bytes: int, step_floats: int, device: torch.device):
+    """Single reusable scratch buffer for rotated W4A4 expert codes + steps (avoids per-layer allocs)."""
+    buf = _w4a4_w_scratch.get((device, 0))
+    if buf is None or buf.numel() < code_bytes:
+        buf = torch.empty((code_bytes,), dtype=torch.uint8, device=device)
+        _w4a4_w_scratch[(device, 0)] = buf
+    sbuf = _w4a4_w_scratch.get((device, 1))
+    if sbuf is None or sbuf.numel() < step_floats:
+        sbuf = torch.empty((step_floats,), dtype=torch.float32, device=device)
+        _w4a4_w_scratch[(device, 1)] = sbuf
+    return buf, sbuf
+
+
+def _w4a4_quantise_bf16(x: torch.Tensor, s: int):
+    rows, K_real = x.shape
+    K_pad = ((K_real + 127) // 128) * 128
+    codes = torch.empty((rows, K_pad // 2), dtype=torch.uint8, device=x.device)
+    u_out = torch.empty((rows, K_pad // 128), dtype=torch.uint32, device=x.device)
+    base = torch.empty((rows,), dtype=torch.float32, device=x.device)
+    _C.moe_w4a4_quantise_bf16(x.data_ptr(), x.stride(0), codes.data_ptr(), u_out.data_ptr(),
+                              base.data_ptr(), rows, K_real, s)
+    return codes, u_out, base
+
+
+def _w4a4_encode_weights(w: torch.Tensor, sc: torch.Tensor, E: int, N: int, K_real: int, s: int):
+    K_pad = ((K_real + 127) // 128) * 128
+    code_bytes = E * N * (K_pad // 2)
+    step_floats = E * N * (K_pad // 128)
+    if MOE_W4A4_CACHE:
+        key = (w.data_ptr(), N, K_real)
+        hit = _w4a4_w_cache.get(key)
+        if hit is not None:
+            return hit
+        w_codes = torch.empty((code_bytes,), dtype=torch.uint8, device=w.device)
+        w_steps = torch.empty((step_floats,), dtype=torch.float32, device=w.device)
+        _C.moe_w4a4_encode_mxfp4(w.data_ptr(), sc.data_ptr(), w_codes.data_ptr(), w_steps.data_ptr(),
+                                 E, N, K_real, s)
+        _w4a4_w_cache[key] = (w_codes, w_steps)
+        return w_codes, w_steps
+    w_codes, w_steps = _w4a4_get_weight_scratch(code_bytes, step_floats, w.device)
+    _C.moe_w4a4_encode_mxfp4(w.data_ptr(), sc.data_ptr(), w_codes.data_ptr(), w_steps.data_ptr(),
+                             E, N, K_real, s)
+    return w_codes, w_steps
+
+
 def _moe_wmma(
     x: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -559,22 +615,44 @@ def _moe_wmma(
         expert_ids = expert_ids.to(torch.int32) if expert_ids.dtype != torch.int32 else expert_ids
         ntp = ntp.to(torch.int32) if ntp.dtype != torch.int32 else ntp
         plans = ((sorted_ids, expert_ids, ntp.data_ptr(), sorted_ids.numel() // bm, cfg),)
-    for sid, eid, ntp_ptr, blocks, c in plans:
-        # bfmt 5: gate_up's K = H (multiple of 64) can take the BK 64 tile with the same 64-row alignment
-        cg = MX_GU_CFG if (bfmt == 5 and c == 0 and H % 64 == 0) else c
-        _C.moe_wmma(x.data_ptr(), x.stride(0), sid.data_ptr(), eid.data_ptr(), ntp_ptr, blocks, nv, top_k,
-                    w13.data_ptr(), s13.data_ptr(), _ptr(z13), bfmt, zmode, group, bn, bk, 0, c1.data_ptr(),
-                    c1.stride(0), N13, H, bf16, cg, s, _ptr(w13_hi), _ptr(w13_bias))
+    w4a4_gu = (bfmt == 5 and bf16 and T >= MOE_W4A4_MIN_T and MOE_W4A4 in ("1", "all", "gate_up")
+               and N13 % 16 == 0 and H % 32 == 0 and H <= 24576)
+    w4a4_dn = (bfmt == 5 and bf16 and T >= MOE_W4A4_MIN_T and MOE_W4A4 in ("1", "all")
+               and H % 16 == 0 and I % 32 == 0 and I <= 24576)
+    if w4a4_gu:
+        a_codes, a_u, a_base = _w4a4_quantise_bf16(x, s)
+        w_codes, w_steps = _w4a4_encode_weights(w13, s13, E, N13, H, s)
+        for sid, eid, ntp_ptr, blocks, c in plans:
+            bm_p = _C.moe_wmma_bm(c)
+            _C.moe_w4a4_mxfp4(a_codes.data_ptr(), a_u.data_ptr(), a_base.data_ptr(),
+                              sid.data_ptr(), eid.data_ptr(), ntp_ptr, blocks, nv, top_k,
+                              w_codes.data_ptr(), w_steps.data_ptr(), 0, c1.data_ptr(), c1.stride(0), N13, H, bm_p, s)
+    else:
+        for sid, eid, ntp_ptr, blocks, c in plans:
+            # bfmt 5: gate_up's K = H (multiple of 64) can take the BK 64 tile with the same 64-row alignment
+            cg = MX_GU_CFG if (bfmt == 5 and c == 0 and H % 64 == 0) else c
+            _C.moe_wmma(x.data_ptr(), x.stride(0), sid.data_ptr(), eid.data_ptr(), ntp_ptr, blocks, nv, top_k,
+                        w13.data_ptr(), s13.data_ptr(), _ptr(z13), bfmt, zmode, group, bn, bk, 0, c1.data_ptr(),
+                        c1.stride(0), N13, H, bf16, cg, s, _ptr(w13_hi), _ptr(w13_bias))
     if situ_beta > 0:
         torch.ops._C.situ_and_mul(inter, c1, float(situ_beta), -1.0 if situ_linear_beta <= 0 else float(situ_linear_beta))
     elif swiglu_limit != 0 and bf16:  # >0: DeepSeek pre-SiLU clamp; <0: SwigluStep post-SiLU clamp
         _C.swiglu_clamp(c1.data_ptr(), inter.data_ptr(), nv, I, swiglu_limit, s)
     else:
         torch.ops._C.silu_and_mul(inter, c1)
-    for sid, eid, ntp_ptr, blocks, c in plans:
-        _C.moe_wmma(inter.data_ptr(), inter.stride(0), sid.data_ptr(), eid.data_ptr(), ntp_ptr, blocks, nv, 1,
-                    w2.data_ptr(), s2.data_ptr(), _ptr(z2), bfmt, zmode, group, bn, bk, tw.data_ptr(), c3.data_ptr(),
-                    c3.stride(0), H, I, bf16, c, s, _ptr(w2_hi), _ptr(w2_bias))
+    if w4a4_dn:
+        h_codes, h_u, h_base = _w4a4_quantise_bf16(inter, s)
+        w_codes, w_steps = _w4a4_encode_weights(w2, s2, E, H, I, s)
+        for sid, eid, ntp_ptr, blocks, c in plans:
+            bm_p = _C.moe_wmma_bm(c)
+            _C.moe_w4a4_mxfp4(h_codes.data_ptr(), h_u.data_ptr(), h_base.data_ptr(),
+                              sid.data_ptr(), eid.data_ptr(), ntp_ptr, blocks, nv, 1,
+                              w_codes.data_ptr(), w_steps.data_ptr(), tw.data_ptr(), c3.data_ptr(), c3.stride(0), H, I, bm_p, s)
+    else:
+        for sid, eid, ntp_ptr, blocks, c in plans:
+            _C.moe_wmma(inter.data_ptr(), inter.stride(0), sid.data_ptr(), eid.data_ptr(), ntp_ptr, blocks, nv, 1,
+                        w2.data_ptr(), s2.data_ptr(), _ptr(z2), bfmt, zmode, group, bn, bk, tw.data_ptr(), c3.data_ptr(),
+                        c3.stride(0), H, I, bf16, c, s, _ptr(w2_hi), _ptr(w2_bias))
     if bf16 and H % 8 == 0:
         out = torch.empty((T, H), dtype=x.dtype, device=x.device)
         _C.moe_combine_bf16(c3.data_ptr(), out.data_ptr(), T, top_k, H, s)

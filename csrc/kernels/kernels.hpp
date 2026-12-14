@@ -409,6 +409,30 @@ struct MoeW3 {
 };
 void moe_w3(const MoeW3& a, hipStream_t s);
 
+// Rotated W4A4 (IU4 x IU4 WMMA) MXFP4 MoE prefill (derived from Strix Engine / Kirei, Apache-2.0).
+struct MoeW4A4 {
+  const std::uint8_t* a_codes = nullptr;  // [rows][K_pad/2] signed int4 codes
+  const std::uint32_t* a_u = nullptr;     // [rows][K_pad/128] packed 4 x u8 group scales
+  const float* a_base = nullptr;          // [rows] f32 row base scale
+  const std::int32_t* sorted_ids = nullptr;
+  const std::int32_t* expert_ids = nullptr;
+  const std::int32_t* ntp = nullptr;
+  int em_blocks = 0, num_valid = 0, a_div = 1;
+  const std::uint8_t* w_codes = nullptr;  // [E][K_pad/16][N/16][16][8] pre-encoded rotated int4 codes
+  const float* w_steps = nullptr;         // [E][K_pad/128][N/16][2][8] pre-encoded block steps
+  const float* topk_w = nullptr;          // [num_valid] or null
+  std::uint16_t* C = nullptr;             // [num_valid][N] BF16
+  std::int64_t c_stride = 0;
+  int N = 0, K = 0, bm = 64;
+};
+void moe_w4a4_encode_mxfp4(const std::uint8_t* W, const std::uint8_t* S,
+                           std::uint8_t* w_codes, float* w_steps,
+                           int E, int N, int K_real, hipStream_t s);
+void moe_w4a4_quantise_bf16(const std::uint16_t* x, std::int64_t x_stride,
+                            std::uint8_t* codes, std::uint32_t* u_out, float* base_out,
+                            int rows, int K_real, hipStream_t s);
+void moe_w4a4_mxfp4(const MoeW4A4& m, hipStream_t s);
+
 void bind(pybind11::module_& m);
 
 }  // namespace strix_kernels

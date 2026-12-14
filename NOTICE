@@ -16,17 +16,29 @@ This product includes software developed by third parties:
    the upstream NOTICE, contributor list, and license text.
 
 -------------------------------------------------------------------------------
-2. Strix Engine / Strix Halo engine lab (Apache License 2.0)
+2. Strix Engine / Strix Halo engine lab (Kirei) (Apache License 2.0)
    https://github.com/hyukudan/strix-halo-engine-lab
    Author: hyukudan (and contributors)
-   Consulted at commit f621ac403ed97de615ef619dd7b582671b062367
+   Consulted / imported at commits:
+     - f621ac403ed97de615ef619dd7b582671b062367 (USB4 host stream wire contract)
+     - eb8dc7de7000019e04d2f0c24321e6b786f7c499 (USB4 diagnostics/striping/abort
+       gating & rotated W4A4 IU4-WMMA routed-MoE prefill)
    Licensed under the Apache License, Version 2.0 (see root LICENSE).
 
-   The USB4 tbstream userspace wire contract used by csrc/usb4/ was learned
-   from its Apache-2.0 usb4_host transport (and pairs with mainline Linux
-   thunderbolt_stream; no GPL-2.0 kernel code from lab/direct_gpu_stream/kernel/
-   is used or included). Files referencing this contract note so in their
-   headers.
+   - USB4 transport (csrc/usb4/, vllm_strix/communicator.py, scripts/strix_doctor.sh):
+     The USB4 tbstream userspace wire contract, cable-first striping / per-stream
+     weights, consumer abort gating, and thunderbolt* netdev health diagnostics
+     were informed by Strix Engine's Apache-2.0 usb4_host transport and ds41-pair
+     check (no GPL-2.0 kernel code from lab/direct_gpu_stream/kernel/ is used or
+     included).
+   - Rotated W4A4 routed-MoE prefill (csrc/third_party/strix_engine/,
+     csrc/kernels/moe_w4a4.hip): Files under csrc/third_party/strix_engine/
+     (hip_wave32_dpp.hpp, integer_math.hpp, a4_tiles.hpp) are imported directly
+     from Strix Engine under Apache-2.0; csrc/kernels/moe_w4a4.hip adapts its
+     rotated block-128 Hadamard IU4xIU4 WMMA algorithm (dense-iu4a4-rot-v1,
+     src/core/iu4a4_rot.hpp & src/core/iu4a4_dense.hpp) and per-projection A8/BF16
+     down fallback (#1548) to vllm-strix's native MXFP4 routed experts. See
+     csrc/third_party/strix_engine/NOTICE for file-level provenance.
 
 -------------------------------------------------------------------------------
 3. ggml / llama.cpp (MIT License)

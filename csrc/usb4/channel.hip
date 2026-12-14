@@ -70,8 +70,9 @@ __global__ void post_kernel(const std::uint8_t* __restrict__ src, std::uint64_t 
   if (threadIdx.x != 0) return;
   const std::uint32_t done = atomicAdd(&st->blocks_done, 1u) + 1u;
   if (done != gridDim.x) return;
-  // Last block: every block's copy is visible system-wide. Publish.
+  // Last block: every block's copy is visible system-wide. Publish unless channel aborted.
   st->blocks_done = 0;
+  if (load_acquire_sys(&ctl->abort) != 0) return;
   st->seq = next_seq;
   ctl->desc_bytes[slot] = bytes;
   ctl->desc_kind[slot] = kind;
@@ -82,27 +83,33 @@ __global__ void post_kernel(const std::uint8_t* __restrict__ src, std::uint64_t 
 // Block until the progress thread finished op (st->seq - seq_lag) (or failed). Returns false on failure.
 // Only block 0 polls the coherent host page; it then opens a device-memory gate the other blocks
 // spin on in L2. Many blocks hammering host memory slowed the CPU-side transfer ~2.5x.
+// Consumer gate (Kirei #1498): check ctl->abort immediately on entry, periodically during spin,
+// and once more before accepting rx_seq so a failed transport never feeds corrupt RX bytes.
 __device__ inline bool wait_rx(HostCtl* ctl, DevState* st, int seq_lag, std::uint64_t timeout_ticks) {
   __shared__ int ok;
   if (threadIdx.x == 0) {
     const std::uint64_t seq = st->seq - static_cast<std::uint64_t>(seq_lag);
     int good = 1;
     if (blockIdx.x == 0) {
-      const std::uint64_t t0 = wall_clock64();
-      unsigned polls = 0;
-      while (load_acquire_sys(&ctl->rx_seq) < seq) {
-        // abort word and realtime clock every 256 polls: reading the clock (s_sendmsg_rtn) on every
-        // iteration stalls the scalar unit in the hot spin
-        if ((++polls & 255u) == 0u) {
-          if (load_acquire_sys(&ctl->abort) != 0) { good = 0; break; }
-          if (wall_clock64() - t0 > timeout_ticks) {
-            st->error = 1;
-            store_release_sys(&ctl->gpu_timeout, 1);
-            good = 0;
-            break;
+      if (load_acquire_sys(&ctl->abort) != 0) {
+        good = 0;
+      } else {
+        const std::uint64_t t0 = wall_clock64();
+        unsigned polls = 0;
+        while (load_acquire_sys(&ctl->rx_seq) < seq) {
+          // Check abort every 64 polls and realtime clock every 256 polls (avoids s_sendmsg_rtn stall).
+          if ((++polls & 63u) == 0u) {
+            if (load_acquire_sys(&ctl->abort) != 0) { good = 0; break; }
+            if ((polls & 255u) == 0u && wall_clock64() - t0 > timeout_ticks) {
+              st->error = 1;
+              store_release_sys(&ctl->gpu_timeout, 1);
+              good = 0;
+              break;
+            }
           }
+          __builtin_amdgcn_s_sleep(2);
         }
-        __builtin_amdgcn_s_sleep(2);
+        if (good && load_acquire_sys(&ctl->abort) != 0) good = 0;
       }
       __hip_atomic_store(&st->gate, good ? seq : ~0ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     } else {
@@ -198,7 +205,7 @@ __global__ void allreduce_small_kernel(typename E::bits* __restrict__ out, const
   for (std::uint64_t i = vec * 16 + threadIdx.x; i < bytes; i += blockDim.x) tx[i] = sb[i];
   __threadfence_system();
   __syncthreads();
-  if (threadIdx.x == 0) {
+  if (threadIdx.x == 0 && load_acquire_sys(&ctl->abort) == 0) {
     st->seq = next_seq;
     ctl->desc_bytes[slot] = bytes;
     ctl->desc_kind[slot] = kExchange;
@@ -254,7 +261,7 @@ __global__ void allreduce_add_rmsnorm_kernel(typename E::bits* __restrict__ out,
   for (std::uint64_t i = vec * 16 + threadIdx.x; i < bytes; i += blockDim.x) tx[i] = sb[i];
   __threadfence_system();
   __syncthreads();
-  if (threadIdx.x == 0) {
+  if (threadIdx.x == 0 && load_acquire_sys(&ctl->abort) == 0) {
     st->seq = next_seq;
     ctl->desc_bytes[slot] = bytes;
     ctl->desc_kind[slot] = kExchange;
@@ -400,9 +407,13 @@ Channel::Channel(std::vector<int> fds, int rank, std::size_t capacity)
 
 void Channel::init_buffers() {
   timeout_ms_ = env_int("VLLM_STRIX_USB4_TIMEOUT_MS", 600000);
+  if (timeout_ms_ <= 0) throw std::invalid_argument("strix_usb4: VLLM_STRIX_USB4_TIMEOUT_MS must be > 0");
   idle_spin_us_ = env_int("VLLM_STRIX_USB4_IDLE_SPIN_US", 20000);
+  if (idle_spin_us_ < 0) throw std::invalid_argument("strix_usb4: VLLM_STRIX_USB4_IDLE_SPIN_US must be >= 0");
   progress_cpu_ = env_int("VLLM_STRIX_USB4_PROGRESS_CPU", -1);
-  max_blocks_ = static_cast<unsigned>(env_int("VLLM_STRIX_USB4_MAX_BLOCKS", 80));
+  const int mb = env_int("VLLM_STRIX_USB4_MAX_BLOCKS", 80);
+  if (mb < 1) throw std::invalid_argument("strix_usb4: VLLM_STRIX_USB4_MAX_BLOCKS must be >= 1");
+  max_blocks_ = static_cast<unsigned>(mb);
   fused_small_ = env_int("VLLM_STRIX_USB4_FUSED_SMALL", 1) != 0;
   fused_max_ = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_FUSED_MAX", 16384));  // bytes; spec verify rows exceed 16 KiB
   slot_stride_ = (capacity_ / 2) & ~std::size_t{63};

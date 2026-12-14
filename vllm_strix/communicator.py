@@ -58,6 +58,47 @@ def _wanted(cpu_group: ProcessGroup, global_ranks) -> bool:
     return hosts[0] != hosts[1]
 
 
+def _discover_cable_first_devices() -> list[str]:
+    """Order /dev/tbstream* round-robin across physical USB4 cables via configfs.
+
+    Ensures 2-part messages (e.g. 16-32 KiB spec-verify all-reduces) always stripe
+    across both physical cables even if a replug/reboot renumbers stream indices.
+    """
+    root = "/sys/kernel/config/thunderbolt/stream"
+    try:
+        cables = sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)))
+    except OSError:
+        return _DEFAULT_DEVICES.split(",")
+    per_cable: list[list[str]] = []
+    for cable in cables:
+        cdir = os.path.join(root, cable)
+        devs: list[str] = []
+        try:
+            chans = sorted(d for d in os.listdir(cdir) if os.path.isdir(os.path.join(cdir, d)))
+        except OSError:
+            continue
+        for ch in chans:
+            idx_path = os.path.join(cdir, ch, "index")
+            try:
+                idx = int(open(idx_path).read().strip())
+            except (OSError, ValueError):
+                continue
+            dev = f"/dev/tbstream{idx}"
+            if os.path.exists(dev):
+                devs.append(dev)
+        if devs:
+            per_cable.append(devs)
+    if len(per_cable) < 2:
+        return _DEFAULT_DEVICES.split(",")
+    ordered: list[str] = []
+    depth = max(len(c) for c in per_cable)
+    for slot in range(depth):
+        for c in per_cable:
+            if slot < len(c):
+                ordered.append(c[slot])
+    return ordered if ordered else _DEFAULT_DEVICES.split(",")
+
+
 def _acquire(cpu_group: ProcessGroup, rank: int, global_ranks: tuple[int, ...]):
     from vllm_strix import _C
 
@@ -66,7 +107,8 @@ def _acquire(cpu_group: ProcessGroup, rank: int, global_ranks: tuple[int, ...]):
         if entry is not None:
             entry["refs"] += 1
             return entry["ch"]
-        devices = os.environ.get("VLLM_STRIX_USB4_DEVICES", _DEFAULT_DEVICES).split(",")
+        env_devs = os.environ.get("VLLM_STRIX_USB4_DEVICES", "").strip()
+        devices = [d.strip() for d in env_devs.split(",") if d.strip()] if env_devs else _discover_cable_first_devices()
         capacity = _env_int("VLLM_STRIX_USB4_CAPACITY_MB", 64) << 20
         # 1. Open locally. Nothing is written yet.
         ch = _C.Channel(devices, rank, capacity, _env_int("VLLM_STRIX_USB4_OPEN_TIMEOUT_MS", 60000))
@@ -76,7 +118,7 @@ def _acquire(cpu_group: ProcessGroup, rank: int, global_ranks: tuple[int, ...]):
         dist.broadcast_object_list(nonce, src=global_ranks[0], group=cpu_group)
         # 3. Hellos: verify the peer and the stream pairing (rank 1 remaps crossed cables).
         desc = ch.pair(int(nonce[0]), _env_int("VLLM_STRIX_USB4_PAIR_TIMEOUT_MS", 60000))
-        logger.info("USB4 pair up (rank %d of %s): %s", rank, list(global_ranks), desc)
+        logger.info("USB4 pair up (rank %d of %s, devices=%s): %s", rank, list(global_ranks), ",".join(devices), desc)
         _channels[global_ranks] = {"ch": ch, "refs": 1, "group": cpu_group, "rank": rank}
         return ch
 

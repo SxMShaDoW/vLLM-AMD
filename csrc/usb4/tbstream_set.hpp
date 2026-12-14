@@ -68,19 +68,24 @@ class TbStreamSet {
   std::size_t opened_streams() const { return opened_; }  // still valid after close(), for the stats line
   const StreamStats& stats() const { return stats_; }
 
-  // Tunables (env: VLLM_STRIX_USB4_MIN_PART, VLLM_STRIX_USB4_SPIN_US, VLLM_STRIX_USB4_CRC).
+  // Tunables (env: VLLM_STRIX_USB4_MIN_PART, VLLM_STRIX_USB4_SPIN_US, VLLM_STRIX_USB4_CRC,
+  //           VLLM_STRIX_USB4_THREAD_MIN, VLLM_STRIX_USB4_WEIGHTS).
   std::size_t min_part = 8192;  // smallest per-stream part when striping
   int spin_us = 2000;           // busy-poll this long without progress before falling to poll()
   bool crc = false;             // CRC-32C over every part's payload
   std::size_t thread_min = 32768;   // exchanges at least this big run one persistent worker per stream
+  // Per-stream relative weights in rank-0 canonical stream order (all 1s = equal split).
+  std::vector<std::uint32_t> weights;
 
  private:
   struct Part;
   struct Worker;
+  void init_tunables(std::size_t n_streams);
   void ensure_workers(std::size_t count);
   void stop_workers();
   bool run(std::vector<Part>& parts, int timeout_ms);
-  bool run_range(Part* parts, std::size_t n, int timeout_ms, std::string& err, std::uint64_t& polls) const;
+  bool run_range(Part* parts, std::size_t n, int timeout_ms, std::string& err, std::uint64_t& polls,
+                 std::atomic<bool>* peer_abort = nullptr) const;
   void plan(std::size_t bytes, std::uint64_t seq, std::vector<std::pair<std::size_t, std::size_t>>& out) const;
 
   std::vector<int> fds_;

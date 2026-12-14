@@ -1,0 +1,16 @@
+Strix Engine / Strix Halo engine lab (Kirei)
+https://github.com/hyukudan/strix-halo-engine-lab
+Author: hyukudan and contributors
+License: Apache License, Version 2.0 (see repository root LICENSE)
+Imported at commit: eb8dc7de7000019e04d2f0c24321e6b786f7c499
+
+Files imported under csrc/third_party/strix_engine/:
+- hip_wave32_dpp.hpp  (from include/strix/hip_wave32_dpp.hpp — unmodified)
+- integer_math.hpp    (from src/core/integer_math.hpp — unmodified)
+- a4_tiles.hpp        (from src/core/a4_tiles.hpp — include path adjusted for local layout)
+
+These Apache-2.0 building blocks provide the gfx1151 wave32 DPP cross-lane exchanges,
+filtered A4 integer quantization helpers, and 128-element orthonormal Walsh-Hadamard
+transform (fwht128 / Emu::fwht) used by csrc/kernels/moe_w4a4.hip (which adapts Strix
+Engine's rotated W4A4 integer-WMMA grouped GEMM algorithm from src/core/iu4a4_rot.hpp
+and src/core/iu4a4_dense.hpp for MXFP4 routed experts).
