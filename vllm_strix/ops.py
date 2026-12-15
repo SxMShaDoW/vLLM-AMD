@@ -464,6 +464,7 @@ direct_register_custom_op("moe_fp8", _moe_fp8, fake_impl=_moe_fp8_fake, target_l
 MOE_WMMA_CFG = int(os.environ.get("VLLM_STRIX_MOE_WMMA_CFG", "-1"))
 MOE_WMMA = os.environ.get("VLLM_STRIX_MOE_WMMA", "1") != "0"
 MX_GU_CFG = int(os.environ.get("VLLM_STRIX_MX_GU_CFG", "1"))  # gate_up tile for MXFP4 (1 = 64x128x64)
+MX_DN_CFG = int(os.environ.get("VLLM_STRIX_MX_DN_CFG", "0"))  # down tile for short-K MXFP4 (0 = 64x128x32)
 MOE_SPLIT = os.environ.get("VLLM_STRIX_MOE_SPLIT", "0") == "1"  # neutral on uniform routes (17.10 vs 17.16 ms at 2K)
 
 
@@ -650,9 +651,12 @@ def _moe_wmma(
                               w_codes.data_ptr(), w_steps.data_ptr(), tw.data_ptr(), c3.data_ptr(), c3.stride(0), H, I, bm_p, s)
     else:
         for sid, eid, ntp_ptr, blocks, c in plans:
+            # bfmt 5: short-K down_proj (I <= 1536, e.g. DS41 symmetric I=1152, LingSante I=384/640)
+            # runs 1.03-1.53x faster on BK=32 (cfg 0) than BK=64 (cfg 1) with the same BM=64 alignment.
+            cd = MX_DN_CFG if (bfmt == 5 and c == 1 and I <= 1536 and MOE_WMMA_CFG < 0) else c
             _C.moe_wmma(inter.data_ptr(), inter.stride(0), sid.data_ptr(), eid.data_ptr(), ntp_ptr, blocks, nv, 1,
                         w2.data_ptr(), s2.data_ptr(), _ptr(z2), bfmt, zmode, group, bn, bk, tw.data_ptr(), c3.data_ptr(),
-                        c3.stride(0), H, I, bf16, c, s, _ptr(w2_hi), _ptr(w2_bias))
+                        c3.stride(0), H, I, bf16, cd, s, _ptr(w2_hi), _ptr(w2_bias))
     if bf16 and H % 8 == 0:
         out = torch.empty((T, H), dtype=x.dtype, device=x.device)
         _C.moe_combine_bf16(c3.data_ptr(), out.data_ptr(), T, top_k, H, s)
@@ -1261,6 +1265,66 @@ def _sparse_mla_bf16_fake(q, kv_cache, paged_kv_indices, paged_kv_indptr, scale,
 
 
 direct_register_custom_op("sparse_mla_bf16", _sparse_mla_bf16, fake_impl=_sparse_mla_bf16_fake, target_lib=strix_lib)
+
+
+def _sparse_mla_bf16_out(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    paged_kv_indices: torch.Tensor,
+    paged_kv_indptr: torch.Tensor,
+    scale: float,
+    out: torch.Tensor,
+    sinks: torch.Tensor | None = None,
+    num_splits: int = 0,
+) -> None:
+    """Zero-copy variant of sparse_mla_bf16 writing directly into pre-allocated `out` (no LSE)."""
+    T, H, D = q.shape
+    assert D in (512, 576) and q.dtype == torch.bfloat16 and kv_cache.dtype == torch.bfloat16
+    assert out.dtype == torch.bfloat16 and out.shape == (T, H, 512) and out.stride(2) == 1
+    rope_dim = D - 512
+    kv_flat = kv_cache.reshape(-1, D)
+    assert kv_flat.stride(1) == 1
+    if T == 0:
+        return
+    q = q if q.stride(2) == 1 else q.contiguous()
+    indices = (paged_kv_indices if (paged_kv_indices.dtype == torch.int32 and paged_kv_indices.is_contiguous())
+               else paged_kv_indices.to(torch.int32).contiguous())
+    indptr = (paged_kv_indptr if (paged_kv_indptr.dtype == torch.int32 and paged_kv_indptr.is_contiguous())
+              else paged_kv_indptr.to(torch.int32).contiguous())
+    sinks_f = None if sinks is None else (sinks if (sinks.dtype == torch.float32 and sinks.is_contiguous())
+                                          else sinks.float().contiguous())
+    if num_splits <= 0:
+        hblocks = (H + 15) // 16
+        num_splits = 1 if T * hblocks >= 64 else min(16, max(1, 64 // max(1, T * hblocks)))
+    if num_splits > 1:
+        part_o = torch.empty((T, num_splits, H, 512), dtype=torch.float32, device=q.device)
+        part_m = torch.empty((T, num_splits, H), dtype=torch.float32, device=q.device)
+        part_l = torch.empty((T, num_splits, H), dtype=torch.float32, device=q.device)
+    else:
+        part_o = part_m = part_l = None
+    _C.sparse_mla_bf16(
+        q.data_ptr(), q.stride(0), q.stride(1),
+        kv_flat.data_ptr(), kv_flat.stride(0), kv_flat.shape[0],
+        indices.data_ptr(), indptr.data_ptr(), _ptr(sinks_f),
+        float(scale), T, H, num_splits,
+        out.data_ptr(), out.stride(0), out.stride(1),
+        0, 0,
+        _ptr(part_o), _ptr(part_m), _ptr(part_l),
+        _stream(), rope_dim,
+    )
+
+
+def _sparse_mla_bf16_out_fake(q, kv_cache, paged_kv_indices, paged_kv_indptr, scale, out, sinks=None, num_splits=0):
+    return None
+
+
+direct_register_custom_op(
+    "sparse_mla_bf16_out",
+    _sparse_mla_bf16_out,
+    mutates_args=["out"],
+    fake_impl=_sparse_mla_bf16_out_fake,
+    target_lib=strix_lib,
+)
 
 
 # ---------------------------------------------------------------------------------------------

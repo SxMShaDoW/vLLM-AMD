@@ -577,9 +577,9 @@ export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256
 
 <a id="deepseek-v41-flash-1214-setup"></a>
 <details>
-<summary><strong>6. DeepSeek-V4.1-Flash-1214</strong> (Official MXFP4+MXFP8, 41–45 tok/s code/edit/JSON, 1,312 tok/s prefill, 256K, Vision, DSpark k=4)</summary>
+<summary><strong>6. DeepSeek-V4.1-Flash-1214</strong> (Official MXFP4+MXFP8, 41–46 tok/s code/edit/JSON, ~1,590 tok/s prefill, 256K, Vision, DSpark k=4)</summary>
 
-> **Model:** [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) — requires **2 × 192 GiB Gorgon Halo (`PRO 495+`)** (`~136 GiB` RAM on Node 0 / `~156 GiB` RAM on Node 1, plus `96 GiB`/node on NVMe for the FP8 Engram tables; `232 GiB` disk on Node 0 and `255 GiB` disk on Node 1, zero duplicated weight shards).
+> **Model:** [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) — requires **2 × 192 GiB Gorgon Halo (`PRO 495+`)** (`~136 GiB` RAM on Node 0 / `~156 GiB` RAM on Node 1 with default `--rows0 1056`, or `~146 GiB` each with `--rows0 1152` on a symmetric headless pair; plus `96 GiB`/node on NVMe for the FP8 Engram tables, zero duplicated weight shards).
 
 **Step 1 — Stage each rank's exact weights, vision encoder, NVMe Engram tables, and DSpark draft dir** (run `--rank 0` on Node 0 and `--rank 1` on Node 1):
 ```bash
@@ -588,6 +588,8 @@ RANK=0   # set RANK=1 on Node 1
 OUT="/path/to/models/DeepSeek-V4.1-Flash-1214-strix-r${RANK}"
 
 # 1. Per-rank MXFP4+MXFP8 weight shards + config/tokenizer metadata (downloads only this rank's half):
+#    Pass --rows0 1152 on BOTH nodes for a balanced 50/50 MoE split on two headless 192 GiB boxes
+#    (the default --rows0 1056 leaves ~20 GiB extra headroom on Node 0 if it also runs a desktop GUI).
 python3 tools/ds41_fetch_rank.py --repo "$REPO" --rank "$RANK" --out "$OUT" --fetch-meta
 
 # 2. Vision encoder (926 MB, BF16):

@@ -290,7 +290,17 @@ def patch_indexer_logits() -> None:
         import triton
         import triton.language as tl
 
-        @triton.jit
+        @triton.jit(
+            do_not_specialize=[
+                "M",
+                "N",
+                "stride_qm",
+                "stride_qh",
+                "stride_kn",
+                "stride_wm",
+                "stride_om",
+            ]
+        )
         def _mqa_logits_bf16_kernel(
             Q, K, S, W, KS, KE, OUT,
             stride_qm, stride_qh,
@@ -317,7 +327,7 @@ def patch_indexer_logits() -> None:
             min_ks = tl.min(ks, axis=0)
             if (n0 >= max_ke) | (n0 + BN <= min_ks):
                 neg_inf = tl.full((BM, BN), float("-inf"), dtype=tl.float32)
-                tl.store(OUT + offs_m[:, None] * stride_om + offs_n[None, :], neg_inf,
+                tl.store(OUT + offs_m[:, None].to(tl.int64) * stride_om + offs_n[None, :], neg_inf,
                          mask=m_mask[:, None] & n_mask[None, :])
                 return
 
@@ -325,7 +335,7 @@ def patch_indexer_logits() -> None:
             offs_h = tl.arange(0, H_PAD)
             h_mask = offs_h < H
 
-            k_tile = tl.load(K + offs_n[:, None] * stride_kn + offs_d[None, :],
+            k_tile = tl.load(K + offs_n[:, None].to(tl.int64) * stride_kn + offs_d[None, :],
                              mask=n_mask[:, None], other=0.0)
             k_t = tl.trans(k_tile)  # [D, BN]
             s_tile = tl.load(S + offs_n, mask=n_mask, other=0.0)  # [BN]
@@ -333,21 +343,22 @@ def patch_indexer_logits() -> None:
             for mi in range(BM):
                 m = m0 + mi
                 if m < M:
+                    m64 = tl.cast(m, tl.int64)
                     ks_i = tl.load(KS + m)
                     ke_i = tl.load(KE + m)
                     if (n0 >= ke_i) | (n0 + BN <= ks_i):
                         neg = tl.full((BN,), float("-inf"), dtype=tl.float32)
-                        tl.store(OUT + m * stride_om + offs_n, neg, mask=n_mask)
+                        tl.store(OUT + m64 * stride_om + offs_n, neg, mask=n_mask)
                     else:
-                        q_m = tl.load(Q + m * stride_qm + offs_h[:, None] * stride_qh + offs_d[None, :],
+                        q_m = tl.load(Q + m64 * stride_qm + offs_h[:, None].to(tl.int64) * stride_qh + offs_d[None, :],
                                       mask=h_mask[:, None], other=0.0)  # [H_PAD, D] bf16
-                        w_m = tl.load(W + m * stride_wm + offs_h, mask=h_mask, other=0.0)  # [H_PAD] fp32
+                        w_m = tl.load(W + m64 * stride_wm + offs_h, mask=h_mask, other=0.0)  # [H_PAD] fp32
                         scores = tl.dot(q_m, k_t, out_dtype=tl.float32)  # [H_PAD, BN]
                         scores = tl.maximum(scores * s_tile[None, :], 0.0)
                         acc = tl.sum(scores * w_m[:, None], axis=0)  # [BN]
                         valid = (offs_n >= ks_i) & (offs_n < ke_i)
                         acc = tl.where(valid, acc, float("-inf"))
-                        tl.store(OUT + m * stride_om + offs_n, acc, mask=n_mask)
+                        tl.store(OUT + m64 * stride_om + offs_n, acc, mask=n_mask)
 
         _logits_buf: list[torch.Tensor | None] = [None]
         _use_triton_mqa = os.environ.get("VLLM_STRIX_DS41_MQA_TRITON", "1") == "1"
@@ -505,3 +516,164 @@ def patch_reasoning_effort_aliases() -> None:
     m["minimal"] = 15
     m["low"] = 30
     m["medium"] = 50
+
+
+def patch_sparse_prefill() -> None:
+    """Route ragged BF16 sparse MLA prefill on gfx1151 to native WMMA HIP (strix::sparse_mla_bf16_out).
+
+    Stock vLLM falls back to an untuned Triton kernel (_sparse_attn_prefill_ragged_kernel) on non-CDNA
+    GPUs (~50.7 ms/layer at T=4096, kv=640; ~14.0 ms/layer SWA-only). Our 8-wave partitioned RDNA 3.5
+    WMMA kernel (csrc/kernels/sparse_mla.hip) has zero register spills and runs 2.75-3.80x faster
+    (18.1 ms sparse / 4.0 ms SWA-only, cos=1.0000000, zero-copy into caller `out`).
+    Opt out with VLLM_STRIX_DS41_SPARSE_PREFILL_HIP=0.
+    """
+    import os
+
+    if os.environ.get("VLLM_STRIX_DS41_SPARSE_PREFILL_HIP", "1") == "0":
+        return
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
+
+    if getattr(ops, "_ON_GFX942", False) or getattr(ops, "_ON_GFX950", False):
+        return
+    orig = ops._rocm_sparse_attn_prefill_ragged_triton
+    if getattr(orig, "_strix_hip", False):
+        return
+    import vllm_strix.ops  # noqa: F401
+
+    def _rocm_sparse_attn_prefill_ragged_hip(
+        q,
+        kv,
+        indices,
+        indptr,
+        scale,
+        attn_sink,
+        nope_head_dim,
+        rope_head_dim,
+        out=None,
+        is_mxfp4=False,
+    ):
+        if (
+            not is_mxfp4
+            and q.ndim == 3
+            and kv.ndim == 2
+            and q.dtype == torch.bfloat16
+            and kv.dtype == torch.bfloat16
+            and q.shape[-1] in (512, 576)
+            and kv.shape[-1] == q.shape[-1]
+            and kv.stride(1) == 1
+            and (out is None or (out.dtype == torch.bfloat16 and out.shape[-1] == 512 and out.stride(2) == 1))
+        ):
+            if out is None:
+                out = torch.empty((q.shape[0], q.shape[1], 512), dtype=torch.bfloat16, device=q.device)
+            torch.ops.strix.sparse_mla_bf16_out(
+                q, kv, indices, indptr, float(scale), out, attn_sink, 0
+            )
+            return out
+        return orig(
+            q=q,
+            kv=kv,
+            indices=indices,
+            indptr=indptr,
+            scale=scale,
+            attn_sink=attn_sink,
+            nope_head_dim=nope_head_dim,
+            rope_head_dim=rope_head_dim,
+            out=out,
+            is_mxfp4=is_mxfp4,
+        )
+
+    _rocm_sparse_attn_prefill_ragged_hip._strix_hip = True
+    ops._rocm_sparse_attn_prefill_ragged_triton = _rocm_sparse_attn_prefill_ragged_hip
+    logger.info_once("strix ds41: enabled native gfx1151 WMMA HIP sparse MLA prefill (strix::sparse_mla_bf16_out)")
+
+
+def patch_inverse_rope() -> None:
+    """Fast bit-exact in-place inverse GPT-J RoPE on gfx1151 (skips copying unchanged NoPE dims).
+
+    Stock _inverse_rope_gptj_kernel reads and rewrites all 448 unchanged NoPE dims even when called
+    in-place on BF16 outputs (4.8 ms/layer at T=4096, H=32). Rotating only the 64 RoPE dims with
+    coalesced 128-bit vector loads runs 7.3x faster (0.66 ms/layer) with max|diff|=0 (bit-exact).
+    Opt out with VLLM_STRIX_DS41_FAST_IROPE=0.
+    """
+    import os
+
+    if os.environ.get("VLLM_STRIX_DS41_FAST_IROPE", "1") == "0":
+        return
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
+
+    if getattr(ops, "_ON_GFX942", False) or getattr(ops, "_ON_GFX950", False):
+        return
+    orig = ops._fused_inverse_rope_gptj
+    if getattr(orig, "_strix_fast", False):
+        return
+
+    import triton
+    import triton.language as tl
+
+    @triton.jit(do_not_specialize=["num_tokens", "num_heads", "s_t", "s_h", "cs_stride"])
+    def _inverse_rope_inplace_vec_kernel(
+        out_ptr,
+        pos_ptr,
+        cos_sin_ptr,
+        s_t,
+        s_h,
+        cs_stride,
+        num_tokens,
+        num_heads,
+        NOPE: tl.constexpr,
+        HALF: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        t = tl.program_id(0)
+        hb = tl.program_id(1)
+        pos = tl.load(pos_ptr + t).to(tl.int64)
+        k = tl.arange(0, HALF)
+        cos = tl.load(cos_sin_ptr + pos * cs_stride + k).to(tl.float32)
+        sin = tl.load(cos_sin_ptr + pos * cs_stride + HALF + k).to(tl.float32)
+        h = hb * BLOCK_H + tl.arange(0, BLOCK_H)
+        hmask = h < num_heads
+        d = tl.arange(0, 2 * HALF)
+        base = t.to(tl.int64) * s_t + h[:, None].to(tl.int64) * s_h + NOPE
+        vals = tl.load(out_ptr + base + d[None, :], mask=hmask[:, None], other=0.0).to(tl.float32)
+        even, odd = tl.split(tl.reshape(vals, (BLOCK_H, HALF, 2)))
+        out_even = even * cos[None, :] + odd * sin[None, :]
+        out_odd = odd * cos[None, :] - even * sin[None, :]
+        rot = tl.reshape(tl.join(out_even, out_odd), (BLOCK_H, 2 * HALF))
+        tl.store(out_ptr + base + d[None, :], rot.to(tl.bfloat16), mask=hmask[:, None])
+
+    def _fused_inverse_rope_gptj_fast(o, positions, cos_sin_cache, rope_head_dim, out=None):
+        if (
+            out is o
+            and o.ndim == 3
+            and o.dtype == torch.bfloat16
+            and o.stride(2) == 1
+            and rope_head_dim > 0
+            and (rope_head_dim & (rope_head_dim - 1)) == 0
+            and cos_sin_cache.shape[-1] == rope_head_dim
+            and cos_sin_cache.stride(-1) == 1
+        ):
+            num_tokens, num_heads, head_dim = o.shape
+            if num_tokens == 0:
+                return out
+            block_h = 8 if num_heads >= 8 else triton.next_power_of_2(num_heads)
+            num_warps = 2 if block_h <= 8 else 4
+            _inverse_rope_inplace_vec_kernel[(num_tokens, triton.cdiv(num_heads, block_h))](
+                o,
+                positions,
+                cos_sin_cache,
+                o.stride(0),
+                o.stride(1),
+                cos_sin_cache.stride(0),
+                num_tokens,
+                num_heads,
+                NOPE=head_dim - rope_head_dim,
+                HALF=rope_head_dim // 2,
+                BLOCK_H=block_h,
+                num_warps=num_warps,
+            )
+            return out
+        return orig(o, positions, cos_sin_cache, rope_head_dim, out=out)
+
+    _fused_inverse_rope_gptj_fast._strix_fast = True
+    ops._fused_inverse_rope_gptj = _fused_inverse_rope_gptj_fast
+    logger.info_once("strix ds41: enabled fast RoPE-only in-place inverse RoPE")
