@@ -8,11 +8,11 @@ Stock vLLM assumes CDNA data-center GPUs (`gfx942`/`gfx950`, wave64, AITER/CK) o
 - **Native RDNA 3.5 (`gfx1151`, wave32) HIP & WMMA Kernels:** Hand-tuned decode GEMVs, fused MoE kernels, and RDNA 3.5 WMMA grouped-GEMM prefill kernels built directly against the `~250 GB/s` LPDDR5X-8000 memory bandwidth roofline:
   - **Native BF16 MoE (`moe_bf16.hip` + `moe_wmma` `BFMT=8`):** 100% bit-exact lossless BF16 MoE decode & 64/128-pair verify dedup (`v_dot2_f32_bf16`, `+128 B` row padding on `w13`, **`216–224 GB/s`**, **3.0–3.2× vs Triton** at `T=8`, **2.0×** at `T=16`) + direct 16-byte BF16→LDS WMMA prefill (**1.34× vs Triton** at 4K).
   - **NVFP4** (`E2M1` + per-16 `FP8-E4M3FN` + per-expert global scale): supports both `compressed-tensors` and `ModelOptNvFp4FusedMoE` (e.g. Qwen4-35B-A3B), 64-pair dedup (`kDedupChunk=8`, `LPR=8` down_proj for `I <= 256`), WMMA prefill, `swiglu_limit` clamping, and SiTU softcaps.
-  - **MXFP4** (`E2M1` + per-32 `E8M0`): decode, **128-pair verify dedup** (`W64=2, kDedupChunk=8` — covers `T=8 × top_k=16` on Kimi-K3.1 DSpark, `2.15–2.36×` faster), SwiGLU, exact post-SiLU `SwigluStepAndMul` (`swiglustep` on BailingMoeV3 / LingSante-3.1-air-VL) & SiTU-GLU (`SituAndMul`), lossless BF16 WMMA prefill, and opt-in **Kirei-derived rotated W4A4 (`iu4` WMMA + block-128 DPP FWHT) prefill** (`VLLM_STRIX_MOE_W4A4`, **1.36–1.52×** GEMM speedup when rotated weights are cached via `VLLM_STRIX_MOE_W4A4_CACHE=1`).
-  - **FP8 / MXFP8** (`E4M3FN` per-tensor, per-channel, and `128×128` block scales, opt-in 128 B row padding for `K % 4096 == 0`) & **INT8** (`i8_to_bf16x2` bit-exact native BF16 decode + `+128 B` row padding, `217.2 GB/s` `lm_head`, opt-in `StrixOnlineInt8LinearMethod`): decode GEMV, grouped `wo_a`, vectorized dequant, and WMMA MoE prefill.
+  - **MXFP4** (`E2M1` + per-32 `E8M0`): decode, **128-pair verify dedup** (`W64=2, kDedupChunk=8` — covers `T=8 × top_k=16` on Kimi-K3.1 DSpark, `2.15–2.36×` faster), SwiGLU, **non-gated clamped-ReLU²** (Mistral 5 NemoChonk `E=512, H=768, I=2048`: `201.6 GB/s` at `T=1`, `cos=0.999993`), exact post-SiLU `SwigluStepAndMul` (`swiglustep` on BailingMoeV3 / LingSante-3.1-air-VL) & SiTU-GLU (`SituAndMul`), lossless BF16 WMMA prefill, and opt-in **Kirei-derived rotated W4A4 (`iu4` WMMA + block-128 DPP FWHT) prefill** (`VLLM_STRIX_MOE_W4A4`, **1.36–1.52×** GEMM speedup when rotated weights are cached via `VLLM_STRIX_MOE_W4A4_CACHE=1`).
+  - **FP8 / MXFP8 & INT8 / INT4 Single-Pass WMMA:** `E4M3FN` per-tensor, per-channel, `128×128` block, and `1×32` E8M0 MXFP8 (`+128 B` row padding on `K % 2048 == 0` / `K % 4096 == 0`); native `i8_to_bf16x2` INT8 (`217–238 GB/s` `lm_head`, online `StrixOnlineInt8LinearMethod`), single-pass RDNA 3.5 `M=1..32` **WMMA W8/W4 (`dense_wmma.hip`)** for DFlash-2 (`block_size=16`) & concurrency, **4-chunk prefill GEMM + USB4 AR overlap** (`VLLM_STRIX_PREFILL_AR_PIPE`), and vectorized `strix::gate_linear` (native BF16 router → exact FP32).
   - **MLX 6-bit (`w6_affine`, hoisted group-sum GEMV) & 4-bit Affine (`q * scale + bias`, `group_size=64`)**, **INT4 (AWQ / GPTQ / Humming)** & **3-bit (NK3 / MLX DWQ affine)**: zero-copy `uint32` loading, `W4_DEDUP` MoE verify (up to 96 pairs, `MOE_GU_LPR=16`), single-pass `MT=9` GEMV with `+128 B` row padding (`W4_PAD`), and WMMA prefill (`moe_wmma cfg=1`).
-  - **Sparse MLA & Indexer:** 8-wave RDNA 3.5 WMMA ragged sparse MLA (`NOPE=512`, `ROPE=0` or `64`, learnable sinks, automatic Split-K) and `24–31×` faster WMMA FP8 paged MQA indexer (`indexer.hip`).
-  - **Architecture Primitives & Guardrails:** Fused manifold hyper-connections (`mhc.hip`), Qwen4 `norm_mean` 4-stream HC aux collapse for DFlash2, deferred NVMe Engram lookups, CMA-aware `strix-mem-guard.service` (100 ms poll, `kho=off` desktop freeze protection), and ROCm adapters for Qwen4-35B-A3B, Kimi-K3.1-Pro REAP80, GLM-5.3 REAP25, ERNIE-5.5-Flash, DeepSeek-V4.1, HY4-Flash, GLM-5.3-Flash, Qwen3.8-Flash-Next, and Inkling 2.
+  - **Sparse MLA, Sparse MQA & Indexer:** 8-wave RDNA 3.5 WMMA ragged sparse MLA (`NOPE=512`, `ROPE=0` or `64`, learnable sinks, automatic Split-K), **4-wave zero-spill RDNA 3.5 WMMA sparse MQA prefill** (`strix::sparse_mqa_bf16`, `D=256`, **6.52× vs Triton**), and `24–31×` faster WMMA FP8 paged MQA indexer (`indexer.hip`).
+  - **Architecture Primitives & Guardrails:** Fused manifold hyper-connections (`mhc.hip`), Qwen4 `norm_mean` 4-stream HC aux collapse for DFlash2, deferred NVMe Engram lookups, CMA-aware `strix-mem-guard.service` (100 ms poll, `kho=off` desktop freeze protection), and ROCm adapters for **Mistral 5 (NemoChonk-Nano-95B)**, **Muse-Glimmer-1.5-30B**, Qwen4-35B-A3B, Kimi-K3.1-Pro REAP80, GLM-5.3 REAP25, ERNIE-5.5-Flash, DeepSeek-V4.1, HY4-Flash, GLM-5.3-Flash, Qwen3.8-Flash-Next, and Inkling 2.
 - **Speculative Decoding Built In:** Full HIP-graph support for **DFlash2** (`block_size=8`, Qwen4 `norm_mean` HC collapse), **DSpark** (including Adaptive Verification with confidence head), **DFly2** (with TP-sharded argmax), **MTP**, and **EAGLE3**.
 
 > **Using an AI coding agent (Claude Code, Codex, Cursor, Antigravity, Hermes, OpenCode)?**
@@ -27,7 +27,7 @@ Stock vLLM assumes CDNA data-center GPUs (`gfx942`/`gfx950`, wave64, AITER/CK) o
 |---|---|
 | **Nodes** | 2 × **AMD Ryzen AI Max+ PRO 495** *(Gorgon Halo, `gfx1151`, Radeon 8065S, 40 CUs, wave32)* |
 | **Unified Memory** | 2 × 188 GiB usable (**192 GiB** LPDDR5X-8000 per node = **376 GiB combined**, ~250 GB/s peak bandwidth/node) |
-| **Strix Halo (`395+`) Compat** | Also runs on **AMD Ryzen AI Max+ 395** (`gfx1151`, Radeon 8060S, 128 GiB/node = ~248 GiB dual): fits Qwen4-35B-A3B-NVFP4 (even single-node `TP=1` or dual `TP=2` at ~25 GiB/node), ERNIE-5.5-Flash (82 GiB/node), Qwen3.8-FP8, GLM-5.3-NVFP4, Qwen3-235B AWQ/DWQ, and Inkling 2 Mini; 268–330 GiB models (Kimi-K3.1 REAP80-q6, GLM-5.3 REAP25, DeepSeek-V4.1, HY4-Flash-FP8) require `2 × 192 GiB` Gorgon Halo (`PRO 495+`) or a smaller quant / KV budget on `2 × 128 GiB` `395+` |
+| **Strix Halo (`395+`) Compat** | Also runs on **AMD Ryzen AI Max+ 395** (`gfx1151`, Radeon 8060S, 128 GiB/node = ~248 GiB dual): fits **Mistral 5 NemoChonk-Nano-95B** (`30 GiB`/node!), **Muse-Glimmer-1.5-30B** (`16–31 GiB`/node!), Qwen4-35B-A3B-NVFP4 (even single-node `TP=1` or dual `TP=2` at ~25 GiB/node), ERNIE-5.5-Flash (82 GiB/node), Qwen3.8-FP8, GLM-5.3-NVFP4, Qwen3-235B AWQ/DWQ, and Inkling 2 Mini; 268–330 GiB models (Kimi-K3.1 REAP80-q6, GLM-5.3 REAP25, DeepSeek-V4.1, HY4-Flash-FP8) require `2 × 192 GiB` Gorgon Halo (`PRO 495+`) or a smaller quant / KV budget on `2 × 128 GiB` `395+` |
 | **Interconnect** | 2 × USB4 / Thunderbolt 4 cables (`4 × /dev/tbstreamN` streams, striped 64 B aligned) |
 | **Software Stack** | ROCm 10.2 / PyTorch + specialized vLLM fork ([`charlie12345/vllm@rocm-dfly2`](https://github.com/charlie12345/vllm/tree/rocm-dfly2), baked into `ghcr.io/charlie12345/vllm-amd:gfx1151`) |
 
@@ -39,8 +39,10 @@ Every checkpoint below has been run end-to-end with real weights on Strix Halo u
 
 | Model | Hugging Face Checkpoint | Quant Format | Fidelity | Params (Total / Active) | Disk Size | Topology & Context | Spec Decode |
 |---|---|---|---|---:|---:|---|---|
+| **Mistral 5 Nano (`NemoChonk-Nano-95B`)** · [setup guide](#nemochonk-nano-95b-setup) | [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | Official **MXFP4** non-gated clamped-ReLU² experts (512E / top-16) + exact **MXFP8** dense/shared + **W8** GDP/latent/`lm_head` *(default, or `=0` for 100% target-lossless BF16)* + dedicated **W4** MTP draft head (`0` target KLD) + `fp8_ds_mla` KV | **Near-lossless W8** (**`0.00097`** true KL vs stock BF16/FP32) · or **100% Target-Lossless** | 95.2B *(40L: 32 GDP + 8 DSA Sparse MQA + Pixtral ViT)* / 6.7B | 59 GiB *(4 shards; 30 GiB/node @ TP=2)* | TP=2 USB4 *(or TP=1)* · **1M** ctx *(2.85M KV tok)* · Vision | Built-in **MTP (`depth=3`, `k=3`)** |
+| **Muse-Glimmer-1.5-30B** · [setup guide](#muse-glimmer-15-setup) | [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) + [`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant) *([collection](https://huggingface.co/collections/meta-models/muse-glimmer-15))* | Official BF16 served as online **W8** (`w8_i8_wmma_bf16`, default), calibrated **Q4KM/GPTQ INT4** (`w4_g128_wmma_bf16`), or **100% lossless BF16** + BF16 KV | **W8: `0.00217` KL** (`99.68%` top-1) · **Q4KM: `0.0684` KL** (`97.64%`) · **Lossless: `0.000`** | 30B dense *(52L, `H=6656`, 32Q/2KV GQA + ViT)* / 30B | 56 GiB + 5.2 GiB *(16–31 GiB/node @ TP=2)* | TP=2 USB4 *(or TP=1)* · **1M** ctx · Vision + Video | **DFlash-2 (`block_size=16`, 5L)** |
 | **DeepSeek-V4.1-Flash-1214** *(also `1017`)* · [setup guide](#deepseek-v41-flash-1214-setup) | [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) *(per-rank split via `tools/ds41_fetch_rank.py` + `ds41_engram_extract.py --from-hf` + `ds41_make_dspark.py`)* | Official **MXFP4** experts (`4.25 bpw`) + **MXFP8** dense/attn/DSpark (`8.03 bpw`) + **FP8/E8M0** NVMe Engram + **BF16** ViT + **INT8** `lm_head` *(~`4.4 bpw` neural avg; opt-in GPTQ INT4 dense)* | **100% Lossless** official precision *(INT8 head ppl-neutral)* | ~544B MoE (40L · 384E / top-6) + 197B Engram + ViT | **~292 GiB** RAM (`136` r0 / `156` r1) + `192 GiB` NVMe Engram (`232` / `255 GiB` disk) | TP=2 USB4 · **256K** ctx · Vision | Built-in **DSpark (`k=4`, adaptive)** |
-| **Qwen4-35B-A3B (Full BF16)** | [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | **100% Native BF16** everywhere (`strix::moe_bf16` + `moe_wmma BFMT=8`, BF16 GDN/QSA/HC/shared/PLE/`lm_head`/DFlash2/vision/KV) | **100% Lossless Native BF16** | 35B *(40L: 30 GDN + 10 QSA + 20B BF16 PLE)* / 3B | 105.8 GiB + 0.74 GiB *(split-NVMe over USB4)* | TP=2 USB4 · **256K** ctx · Vision | **DFlash2 (`block_size=8`, `norm_mean`)** *(or built-in MTP `k=5`)* |
+| **Qwen4-35B-A3B (Full BF16 & Obliterated)** | [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) *(or uncensored [`OBLITERATUS/Qwen4-35B-A3B-OBLITERATED`](https://huggingface.co/OBLITERATUS/Qwen4-35B-A3B-OBLITERATED))* + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | **100% Native BF16** everywhere (`strix::moe_bf16` + `moe_wmma BFMT=8`, BF16 GDN/QSA/HC/shared/PLE/`lm_head`/DFlash2/vision/KV) | **100% Lossless Native BF16** | 35B *(40L: 30 GDN + 10 QSA + 20B BF16 PLE)* / 3B | 105.8 GiB *(47 GiB text-only abl.)* + 0.74 GiB | TP=2 USB4 · **1M** native ctx · Vision | **DFlash2 (`block_size=8`, `norm_mean`)** *(or built-in MTP `k=5`)* |
 | **Qwen4-35B-A3B (NVFP4)** | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) *(base: [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B))* + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | **ModelOpt NVFP4** experts (W4A16, 256E / top-8) + FP8 PLE + **exact BF16** HC/shared/vision/KV/DFlash2 + INT8 `lm_head` *(opt-in `DENSE_W8=attn|1`)* | **Near-lossless W4A16** *(98.5% GSM8K, 88.3% AIME'25)* | 35B *(40L: 30 GDN + 10 QSA + PLE)* / 3B | 43.7 GiB + 0.74 GiB | TP=2 USB4 *(or TP=1)* · **256K** ctx · Vision | **DFlash2 (`block_size=8`, `norm_mean`)** *(or built-in MTP `k=5`)* |
 | **LingSante-3.1-air-VL** *(Medical VL)* | [`inclusionAI/LingSante-3.1-air-VL-MXFP4`](https://huggingface.co/inclusionAI/LingSante-3.1-air-VL-MXFP4) + opt. [`manateelazycat/LingSante-3.1-air-VL-MTP-Overlay`](https://huggingface.co/manateelazycat/LingSante-3.1-air-VL-MTP-Overlay) | **MXFP4** experts (512E / top-8, exact `swiglustep` on L35–41) + **128×128 block FP8** dense/shared + BF16 ViT/MLA/KV + INT8 `lm_head` | **Official MXFP4 + FP8** *(lossless MTP overlay)* | 125B *(42L: 35 KDA + 7 MLA + 27L ViT)* / ~6B | 64.8 GiB (+ 1.56 GiB MTP) *(split-NVMe over USB4)* | TP=2 USB4 *(or TP=1)* · **128K** ctx · Vision | **MTP Overlay (`k=2`, zero-training lossless)** *(or `k=0` base)* |
 | **LingSante-3.1-flash** *(Flagship Medical)* | [`inclusionAI/LingSante-3.1-flash-MXFP4`](https://huggingface.co/inclusionAI/LingSante-3.1-flash-MXFP4) + [`AQ-MedAI/LingSante-3.1-flash-MXFP4-DSpark`](https://huggingface.co/AQ-MedAI/LingSante-3.1-flash-MXFP4-DSpark) | **MXFP4** experts (512E / top-8, exact `swiglustep` on L65–71) + **128×128 block FP8** *(or opt-in calibrated **GPTQ INT4** dense, `KLD=0.0097`)* + BF16 MLA/KV + INT8 `lm_head` | **Official MXFP4 + FP8** *(GPTQ dense: **0.0097 KLD**, **98.3%** top-1)* | 72L *(63 KDA + 9 MLA, 512E / top-8)* | 291.6 GiB + 12.7 GiB *(split-NVMe over USB4)* | TP=2 USB4 · **128K** ctx *(262K native)* | **Adaptive DSpark (`k=5`)** *(or built-in MTP `k=3`)* |
@@ -62,8 +64,10 @@ All numbers below are **real-weight, single-user** measurements on Strix Halo (`
 
 ### Prefill Throughput (Uncached Prompts)
 
-| Model & Quant | Short (~2K–2.7K) | Medium (~7K–10.7K) | Long (~28K–82K) | Notes |
+| Model & Quant | Short (~2K–2.7K) | Medium (~7K–16K) | Long (~28K–93K) | Notes |
 |---|---:|---:|---:|---|
+| **Mistral 5 NemoChonk-Nano-95B** *(MXFP4+MXFP8+W8, `sparse_mqa_bf16` + `MNBT=8192`)* | **1,588.4 tok/s** *(1.9K)* / **1,954.4** *(3.8K)* | **2,221.3** *(7.8K)* / **2,285.4 tok/s** *(15.7K)* | **1,804 tok/s** *(93.2K needle)* | 32 GDP + 8 DSA Sparse MQA (`sparse_mqa_bf16` **6.5×** vs Triton + 72L USB4 AR pipe); **100% needle HIT @ 93.2K** (`51.7s`); **2.38×** vs stock ROCm (`961 tok/s`); 100% target-lossless: **2,105.7 tok/s** @ 15.7K |
+| **Muse-Glimmer-1.5-30B** *(30B dense, W8 / Q4KM / Lossless BF16 + `ar_pipe`)* | — | **1,136.2** *(W8)* / **1,150.0 tok/s** *(BF16, 11.8K)* | — | 52L dense GQA (32Q/2KV) + 4-chunk prefill USB4 AR overlap; `MNBT=8192`; post-11.8K decode: **62.4** (W8) / **75.1 tok/s** (Q4KM) |
 | **Qwen4-35B-A3B** *(100% Native BF16, `moe_wmma BFMT=8`)* | — | **2,566.0 tok/s** *(11.4K)* | **2,585.5 tok/s** *(61.3K)* | 100% bit-exact BF16 across all weights/PLE/KV; **100% needle HIT @ 11.4K & 61.3K** (`49.5 tok/s` post-61K decode); flat scaling |
 | **Qwen4-35B-A3B** *(RadixArk NVFP4, exact BF16 dense)* | **2,027.5 tok/s** *(2.2K)* | **2,510.4 tok/s** *(8.7K)* | **2,480.4** *(28.6K)* / **2,592.2 tok/s** *(57.4K)* | 30 GDN + 10 QSA (`qsa_gqa.hip` + `moe_wmma`); **100% needle HIT @ 57.4K** (`105.7 tok/s` decode after prefill); `DENSE_W8=1`: **2,551.3 tok/s** @ 57.4K |
 | **LingSante-3.1-air-VL** *(Official MXFP4 + FP8, `MNBT=8192`)* | — | **2,407.3** *(16.8K, base)* / **2,274.5 tok/s** *(17.2K, MTP)* | **1,739.7** *(60.4K, base)* / **1,658.1 tok/s** *(59.0K, MTP)* | 35 KDA + 7 MLA + 27L ViT (`275–290 ms` Vision PNG TTFT); **100% needle HIT @ 17K & 60K** (`58.0 / 40.4 tok/s` post-prefill decode w/ MTP `k=2`) |
@@ -82,6 +86,11 @@ All numbers below are **real-weight, single-user** measurements on Strix Halo (`
 
 | Model & Quant | Speculator | Coding | Math / Reasoning | Prose / QA | Acceptance / Cadence | Memory Headroom (2×188 GiB) |
 |---|---|---:|---:|---:|---|---|
+| **Mistral 5 NemoChonk-Nano-95B** *(Near-Lossless W8 default, `true KL=0.00097`)* | **Built-in MTP (`k=3`)** | **61.6 tok/s** *(code)* / **73.7** *(edit)* / **92.4** *(peak)* | **84.0 tok/s** *(math, `high`)* | **47.7 tok/s** *(T=1.0; C=2/4: **92.0 / 107.9** agg)* | `1.60–2.81 tok/step` · **`33.5 ms/step`** (**3.81×** vs stock ROCm `127.6 ms/step`; `W4` draft head = `0` target KLD; native BF16 `GateLinear`; `K%2048` MXFP8 pad; tool-call PASS) | **~140 GiB free / node** (`30.0 GiB` weights, `2.85M` KV tok, **1M ctx**) |
+| **Mistral 5 NemoChonk-Nano-95B** *(100% Target-Lossless BF16/MXFP8/MXFP4)* | **Built-in MTP (`k=3`)** | **50.5 tok/s** *(code)* / **77.2** *(peak)* | **65.7 tok/s** *(math, `high`)* | **36.2 tok/s** *(T=1.0)* | `1.61–2.91 tok/step` · **`44.3 ms/step`** (**2.88×** vs stock ROCm; zero target quantization, dedicated `W4` draft head = `0` target KLD) | **~138 GiB free / node** (`31.5 GiB` weights, `2.85M` KV tok, **1M ctx**) |
+| **Muse-Glimmer-1.5-30B** *(Near-Lossless W8 default, `KL=0.00217`, `99.68%` top-1)* | **DFlash-2 (`block_size=16`)** | **45.9 tok/s** *(code)* / **103.2** *(tool)* | **69.5 tok/s** *(math)* | **31.6 tok/s** *(prose)* / **62.4** *(post-12K)* | Single-pass `w8_i8_wmma_bf16` (`M=1..32`) + W8 draft; **2.3×** faster than lossless BF16 at Q8_0 fidelity | **~150 GiB free / node** (`~16 GiB` weights, **1M ctx**) |
+| **Muse-Glimmer-1.5-30B** *(Calibrated Q4KM GPTQ, `KL=0.0684`, `97.64%` top-1)* | **DFlash-2 (`block_size=16`)** | **51.0 tok/s** *(code)* / **106.5** *(tool)* | **75.0 tok/s** *(math)* | **43.0 tok/s** *(prose)* / **75.1** *(post-12K)* | Single-pass `w4_g128_wmma_bf16` (`M=1..32`); RTN W4 hits **53.9** code / **126.9** tool (`KL=0.197`) | **~155 GiB free / node** (`~11 GiB` weights, **1M ctx**) |
+| **Muse-Glimmer-1.5-30B** *(100% Lossless BF16 target, `KL=0.000`)* | **DFlash-2 (`block_size=16`, W8 draft)** | **19.8 tok/s** *(code)* / **59.5** *(tool)* | **36.0 tok/s** *(math)* | **19.0 tok/s** *(prose)* / **32.8** *(post-12K)* | 100% bit-exact BF16 target weights + W8 draft (`0.000` target KLD) | **~140 GiB free / node** (`~28 GiB` weights, **1M ctx**) |
 | **Qwen4-35B-A3B** *(100% Native BF16, `strix::moe_bf16`)* | **DFlash2 (`block_size=8`, `norm_mean`)** | **125.5 tok/s** *(HumanEval)* / **94.0** *(1K LRU)* / **65.1** *(Rust T=1.0)* | **103.9** *(math)* / **102.3** *(GSM8K)* / **104.2** *(JSON)* | **44.0 tok/s** *(T=1.0; BS=2/4: **70.5 / 106.8** agg)* | `MAL 4.40–6.10` *(HumanEval 6.10, GSM8K 5.86 w/ 100% pos0+pos1)* · **`46.5–48.6 ms/step`** *(zero quant anywhere; 2 parallel tool calls in **1.28s**)* | **71–74 GiB free / node** (`2.62M` BF16 KV tok) |
 | **Qwen4-35B-A3B** *(RadixArk NVFP4 + `DENSE_W8=attn`)* | **DFlash2 (`block_size=8`, `norm_mean`)** | **169.6 tok/s** *(HumanEval)* / **100.6** *(1K LRU)* / **93.9** *(Rust T=1.0)* | **181.7** *(math)* / **165.6** *(GSM8K)* / **97.1** *(JSON)* | **89.5 tok/s** *(T=1.0; BS=2/4: **137.4 / 144.4** agg)* | `MAL 5.16–5.39` *(HumanEval/Math/GSM8K)* · **`28.2–30.2 ms/step`** *(INT8 GDN/QSA + exact BF16 HC/DFlash2; 2 parallel tool calls in **0.90s**)* | **109–112 GiB free / node** (`2.62M` BF16 KV tok) |
 | **Qwen4-35B-A3B** *(RadixArk NVFP4, exact padded BF16 `DENSE_W8=0`)* | **DFlash2 (`block_size=8`, `norm_mean`)** | **173.0 tok/s** *(HumanEval)* / **84.9** *(1K LRU)* / **83.7** *(Rust T=1.0)* | **163.6** *(math)* / **156.4** *(GSM8K)* / **141.6** *(JSON)* | **77.0 tok/s** *(T=1.0; BS=4: **142.3** agg)* | `MAL 5.38–5.76` *(HumanEval/Math/GSM8K)* · `31.5–33.2 ms/step` *(100% bit-exact BF16 dense + `gemv_skinny` HC; **2,592 tok/s** @ 57.4K prefill)* | **108–111 GiB free / node** (`2.62M` BF16 KV tok) |
@@ -131,6 +140,10 @@ Measured on Radeon 8060S (`gfx1151`) with rotated buffers (cold 32 MB MALL cache
 | **MLX-4bit `moe_wmma` prefill** (192E/top-8, 4K, `cfg=1`) | `99.7 ms` | `479 ms` *(default `cfg=3`)* | **4.8×** |
 | **NK3 3-bit MoE decode** (same shape) | `138 µs` | `180 µs` *(W4)* | **1.30×** (`217 GB/s`) |
 | **WMMA FP8 Paged Indexer** (`8K` / `100K` ctx, 40L) | `0.79 ms` / `6.60 ms` | `24.9 ms` / `189.8 ms` *(scalar)* | **31.2× / 28.8×** |
+| **WMMA Sparse MQA Prefill (`sparse_mla.hip`, `D=256`, 4-wave zero-spill)** (NemoChonk `T=128 / 2048 / 3475`) | `0.02 / 3.02 / 7.68 ms` | `0.13 / 21.28 / 50.07 ms` *(Triton)* | **6.35× – 7.06×** (`cos=0.999999`, `lse_ok`) |
+| **Non-Gated MXFP4 Clamped-ReLU² MoE (`mxfp4.hip`)** (NemoChonk `E=512, H=768, I=2048`, `T=1 / T=4 dedup`) | `82.9 µs` / `135.5 µs` | — *(stock Triton)* | **`201.6 / 172.7 GB/s`** (`cos=0.999993`) |
+| **Vectorized Native-BF16 `GateLinear` (`strix::gate_linear`)** (`512×3072`, `M=4` → exact FP32) | `14.8 µs` *(decode)* / `408 µs` *(4K prefill)* | `58.7 µs` / `2,251 µs` *(FP32 SGEMM)* | **3.97× decode / 5.5× prefill** (`0` KLD) |
+| **Single-Pass `M=1..32` Dense WMMA (`dense_wmma.hip`, W8 / W4 g128)** (DFlash-2 `M=16` verify) | **`~235–248 GB/s`** | multi-pass GEMV / dequant+hipBLASLt | **1.46× – 2.12×** at `M=10..16` |
 | **WMMA Sparse MLA (`sparse_mla.hip`)** (HY4 2K prefill / decode) | `252 ms` / `<27 ms` | `13,215 ms` / `2,405 ms` *(Triton)* | **52.4× / ~100×** |
 | **WMMA QSA Sparse GQA (`qsa_gqa.hip`)** (4K×2048 full / masked / decode) | `19.1 ms` / `10.2 ms` / `0.02 ms` | `44.5 ms` / `41.5 ms` / `0.06 ms` *(Triton)* | **2.32× – 4.08×** (`438 GB/s` L2/MALL) |
 | **Fused mHC (`mhc.hip`, immediate)** (GLM-5.3, 23 steps) | `175.6 ms` | `2,118 ms` *(PyTorch)* | **12.1×** (`-57.3 ms/step`) |
@@ -145,7 +158,7 @@ Measured on Radeon 8060S (`gfx1151`) with rotated buffers (cold 32 MB MALL cache
 `vllm-strix` hooks cleanly into vLLM via standard Python entry points:
 
 - `vllm.platform_plugins` → `StrixRocmPlatform` (`RocmPlatform` subclass selecting the USB4 communicator and enabling ROCm quantization targets).
-- `vllm.general_plugins` → registers custom quantization methods (`strix_awq`, `strix_gptq`, `strix_fp8`, `strix_humming`, `strix_mlx4`, `strix_mlx_mxfp4`), host-direct dual-USB4 shard streaming (`__init__.py`), CMA-aware memory guard (`mem_guard.py`), RDNA 3.5 WMMA attention/indexer/mHC hooks, post-grad `all_reduce + RMSNorm` fusion (`arfuse.py`), and model-specific adapters (`qwen38.py` incl. Qwen4-35B-A3B & DFlash2, `kimi_k31.py`, `glm53_reap.py`, `ernie55.py`, `ds41/`, `hy4flash.py`, `glm53.py`, `inkling2/`).
+- `vllm.general_plugins` → registers custom quantization methods (`strix_awq`, `strix_gptq`, `strix_fp8`, `strix_humming`, `strix_mlx4`, `strix_mlx_mxfp4`), host-direct dual-USB4 shard streaming (`__init__.py`), CMA-aware memory guard (`mem_guard.py`), RDNA 3.5 WMMA attention/indexer/mHC/dense hooks, post-grad `all_reduce + RMSNorm` fusion (`arfuse.py`), and model-specific adapters (`nemochonk.py` for Mistral 5, `glimmer.py` for Muse-Glimmer-1.5, `qwen38.py` incl. Qwen4-35B-A3B & DFlash2, `kimi_k31.py`, `glm53_reap.py`, `ernie55.py`, `ds41/`, `hy4flash.py`, `glm53.py`, `inkling2/`).
 
 ### USB4 Transport (`csrc/usb4/`)
 
@@ -331,6 +344,9 @@ Download any tested checkpoint from Hugging Face (make sure both nodes can acces
 
 ```bash
 # Examples (pick the model you want to run):
+hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir /path/to/models/NemoChonk-Nano-95B-A7B-Preview
+hf download meta-models/Muse-Glimmer-1.5-30B --local-dir /path/to/models/Muse-Glimmer-1.5-30B
+hf download meta-models/Muse-Glimmer-1.5-30B-assistant --local-dir /path/to/models/Muse-Glimmer-1.5-30B-assistant
 hf download pipenetwork/GLM-5.3-REAP25-MLX-4bit --local-dir /path/to/models/GLM-5.3-REAP25-MLX-4bit
 hf download RedHatAI/GLM-5.3-speculator.dspark --local-dir /path/to/models/GLM-5.3-DSpark
 hf download Qwen/Qwen3.8-Flash-Next-FP8 --local-dir /path/to/models/Qwen3.8-Flash-Next-FP8
@@ -462,8 +478,74 @@ export VLLM_STRIX_USB4=1 VLLM_STRIX_LOAD_CLONE=1 VLLM_STRIX_LMHEAD_W8=1
 
 #### Per-Model Serving Recipes (`TP=2` flags to substitute into the command above)
 
+<a id="nemochonk-nano-95b-setup"></a>
 <details>
-<summary><strong>1. Qwen4-35B-A3B (Full BF16 or NVFP4) + DFlash2</strong> (BF16: 126 tok/s HumanEval, 94 tok/s 1K coding, 2,586 tok/s prefill @ 61K · NVFP4: 182 tok/s math, 173 tok/s HumanEval, 256K, Vision)</summary>
+<summary><strong>0a. Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview)</strong> (61.6 code / 73.7 edit / 84.0 math / 92.4 peak tok/s, 107.9 tok/s @ C=4, 2,285 tok/s prefill, 1M ctx, Vision, MTP k=3)</summary>
+
+> **Model:** [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (`59 GiB`, `30.0 GiB`/node at `TP=2`, fits comfortably on both `2 × 128 GiB` Strix Halo `395+` and `2 × 192 GiB` Gorgon Halo `PRO 495+`). Requires `mistral-common>=2.0.0rc1` (`uv pip install --prerelease=allow "mistral-common[image]>=2.0.0rc1"`, already baked into the Docker image) and our `charlie12345/vllm@rocm-dfly2` fork.
+> - **Default Near-Lossless `W8` (`scripts/serve_hermes.sh up nemochonk`, `true KL = 0.00097`):** `33.5 ms/step` (**3.81×** vs stock ROCm), **47.7 tok/s** prose, **61.6 tok/s** code, **73.7 tok/s** edit, **84.0 tok/s** math (`high`), **92.0 / 107.9 tok/s** agg at `c=2`/`c=4`, **2,285 tok/s** 16K prefill, **1,804 tok/s** sustained @ 93.2K needle (PASS).
+> - **100% Target-Lossless BF16/MXFP8/MXFP4:** set `VLLM_STRIX_LMHEAD_W8=0 VLLM_STRIX_NEMOCHONK_DENSE_W8=0` (keeps dedicated `W4` MTP draft head at `0.000` target KLD → `44.3 ms/step`, **50.5** code / **65.7** math / **2,106 tok/s** 16K prefill).
+> - **Reasoning effort note:** Mistral 5 accepts `reasoning_effort` values `"low"`, `"high"`, or `"max"` (not `"medium"`).
+
+```bash
+# Extra env (near-lossless W8 default; set LMHEAD_W8=0 and NEMOCHONK_DENSE_W8=0 for 100% target-lossless):
+export VLLM_ROCM_USE_AITER=0
+export VLLM_STRIX_LOAD_CLONE=0
+export VLLM_STRIX_LMHEAD_W8=1
+export VLLM_STRIX_W8_PAD=1
+export VLLM_STRIX_NEMOCHONK=1
+export VLLM_STRIX_NEMOCHONK_DENSE_W8=w8
+export VLLM_STRIX_NEMOCHONK_DRAFT_LMHEAD=w4
+export VLLM_STRIX_NEMOCHONK_LOCAL_ARGMAX=1
+export VLLM_STRIX_NEMOCHONK_SPARSE_MQA_HIP=1
+export VLLM_STRIX_NEMOCHONK_GATE_BF16=1
+export VLLM_STRIX_USB4_FUSED_MAX=32768
+export VLLM_STRIX_MX_MAX_T=8
+export VLLM_STRIX_PREFILL_AR_PIPE=1
+export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256
+
+# Model flags:
+--served-model-name nemochonk-nano-95b-strix \
+--config-format mistral --tokenizer-mode mistral --load-format mistral \
+--dtype bfloat16 --max-model-len 1048576 --max-num-seqs 4 --max-num-batched-tokens 8192 \
+--kv-cache-memory-bytes 17179869184 \
+--limit-mm-per-prompt '{"image":16}' --mm-encoder-attn-backend TRITON_ATTN \
+--safetensors-load-strategy lazy \
+--enable-auto-tool-choice --tool-call-parser mistral --reasoning-parser mistral \
+--compilation-config '{"mode":3,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}' \
+--speculative-config '{"method":"mtp","num_speculative_tokens":3}'
+```
+</details>
+
+<a id="muse-glimmer-15-setup"></a>
+<details>
+<summary><strong>0b. Muse-Glimmer-1.5-30B + DFlash-2</strong> (W8: 45.9 code / 69.5 math / 103.2 tool tok/s, KL=0.0022 · Q4KM: 51.0 code / 75.0 math / 106.5 tool · 1,150 tok/s prefill, 1M ctx, Vision+Video)</summary>
+
+> **Models:** [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (`56 GiB`) + [`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant) (`5.2 GiB` DFlash-2 `block_size=16`) — fits easily on both `2 × 128 GiB` Strix Halo `395+` and `2 × 192 GiB` Gorgon Halo `PRO 495+`.
+> - **`VLLM_STRIX_GLIMMER_OPT=w8` (default, `KL=0.00217`, `99.68%` top-1):** online per-channel INT8 with single-pass `w8_i8_wmma_bf16` (`M=1..32`) + 4-chunk prefill USB4 AR overlap (**45.9** code / **69.5** math / **31.6** prose / **103.2** tool / **1,136 tok/s** @ 11.8K prefill).
+> - **`VLLM_STRIX_GLIMMER_OPT=q4km:<dir>` (`KL=0.0684`, `97.64%` top-1):** calibrated GPTQ INT4 (`w4_g128_wmma_bf16`, **51.0** code / **75.0** math / **43.0** prose / **106.5** tool).
+> - **`VLLM_STRIX_GLIMMER_OPT=lossless` (`KL=0.000`):** 100% bit-exact BF16 target + W8 draft (**19.8** code / **36.0** math / **59.5** tool / **1,150 tok/s** prefill).
+
+```bash
+# Extra env:
+export VLLM_STRIX_LOAD_CLONE=0
+export VLLM_STRIX_GLIMMER_OPT=w8         # lossless | w8 | w4 | q4km:/path/to/gptq
+export VLLM_STRIX_PREFILL_AR_PIPE=1
+
+# Model flags:
+--served-model-name muse-glimmer-1.5-30b-strix \
+--dtype bfloat16 --kv-cache-dtype bfloat16 \
+--max-model-len 1048576 --max-num-seqs 16 --max-num-batched-tokens 8192 \
+--kv-cache-memory-bytes 17179869184 \
+--limit-mm-per-prompt '{"image":16,"video":2}' --mm-encoder-attn-backend TRITON_ATTN \
+--safetensors-load-strategy lazy --generation-config auto \
+--enable-auto-tool-choice --tool-call-parser muse_glimmer --reasoning-parser muse_glimmer \
+--speculative-config '{"method":"dflash","model":"/path/to/Muse-Glimmer-1.5-30B-assistant","num_speculative_tokens":15,"enable_adaptive_verification":false}'
+```
+</details>
+
+<details>
+<summary><strong>1. Qwen4-35B-A3B (Full BF16, Obliterated, or NVFP4) + DFlash2</strong> (BF16: 126 tok/s HumanEval, 94 tok/s 1K coding, 2,586 tok/s prefill @ 61K · NVFP4: 182 tok/s math, 173 tok/s HumanEval, 1M ctx, Vision)</summary>
 
 > **Note:** Pass `--tokenizer /path/to/Qwen4-35B-A3B/tokenizer-compat` for the fast Rust tokenizer + chat template.
 > - **100% Lossless Native BF16 (`Qwen/Qwen4-35B-A3B`, `serve_hermes.sh up qwen4bf16`):** Set `VLLM_STRIX_MOE_BF16=1`, `VLLM_STRIX_LMHEAD_W8=0`, `VLLM_STRIX_QWEN4_DENSE_W8=0` — **zero quantization anywhere** (`46.5–48.6 ms/step`, **125.5 tok/s** HumanEval at `MAL=6.10`, **94.0 tok/s** 1K Python LRU, **2,585.5 tok/s** prefill @ 61.3K, **71–74 GiB free/node**).
@@ -748,7 +830,10 @@ Edit the model paths, venv path, and node IPs at the top of `scripts/strix_pair.
 scripts/strix_pair.sh up /path/to/model [vllm serve args...]
 scripts/strix_pair.sh down
 
-# Preconfigured model profiles (qwen4bf16 | qwen4 | ling31air | kimi31reap | glm53reap | ling31 | ernie55 | qwen38 | glm53 | hy4 | ds41 | w4 | dwq)
+# Preconfigured model profiles (nemochonk | glimmer15 | qwen4bf16 | qwen4abl | qwen4 | ling31air | kimi31reap | glm53reap | ling31 | ernie55 | qwen38 | glm53 | hy4 | ds41 | w4 | dwq)
+scripts/serve_hermes.sh up nemochonk
+scripts/serve_hermes.sh up glimmer15
+scripts/serve_hermes.sh up qwen4bf16
 scripts/serve_hermes.sh up qwen4
 scripts/serve_hermes.sh up kimi31reap
 scripts/serve_hermes.sh up glm53reap
@@ -819,6 +904,8 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 | `VLLM_STRIX_ERNIE55` | `1` | Enables lazy ROCm/gfx1151 adapter for `baidu/vLLM-ERNIE` (`ERNIE-5.5-Flash-Preview`) |
 | `VLLM_STRIX_MOE_WMMA_CFG` | `-1` (auto) | Overrides WMMA grouped-GEMM MoE tile config (`1` = `BM=64` for MLX-4bit 192E, `3` = `BM=128` for MXFP4 512E) |
 | `VLLM_STRIX_MOE_W4A4` / `MOE_W4A4_CACHE` | `0` / `0` | Opt-in Kirei-derived rotated `iu4` WMMA MXFP4 MoE prefill (`0` = exact BF16 WMMA, `gate_up` = W4A4 gate+up + BF16 down, `1` = full W4A4); set `CACHE=1` to pre-rotate weights in VRAM for **1.36–1.52×** prefill speedup on models with RAM headroom |
+| `VLLM_STRIX_NEMOCHONK` / `_DENSE_W8` / `_DRAFT_LMHEAD` / `_SPARSE_MQA_HIP` / `_GATE_BF16` | `1` / `0` (`w8` in profile) / `w4` / `1` / `1` | Mistral 5 NemoChonk acceleration: non-gated MXFP4 clamped-ReLU² MoE, `strix::sparse_mqa_bf16` (**6.5×** prefill), online `W8` GDP/latent dense (`0` = 100% lossless), dedicated `W4` MTP draft `lm_head` (`0` target KLD), and native BF16 `GateLinear` (exact FP32 accum) |
+| `VLLM_STRIX_GLIMMER_OPT` / `VLLM_STRIX_DENSE_WMMA` / `VLLM_STRIX_PREFILL_AR_PIPE` | `off` (`w8` in profile) / `1` / `1` | Muse-Glimmer-1.5 quantization (`lossless`, `w8`, `w4`, `q4km:<dir>`), single-pass `M=1..32` RDNA 3.5 WMMA W8/W4 kernels (`dense_wmma.hip`), and 4-chunk prefill GEMM + USB4 AR overlap |
 | `VLLM_STRIX_GLM53` / `HY4FLASH` / `INKLING2` | `0` | Enables model-specific gfx1151 adapters |
 
 ---

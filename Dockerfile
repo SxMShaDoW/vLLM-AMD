@@ -150,8 +150,9 @@ ENV ROCM_PATH=/opt/rocm-core \
     PATH="$VENV/bin:/opt/rocm-core/bin:/usr/local/bin:/usr/bin:/bin"
 
 # Install prebuilt upstream vLLM wheel + runtime deps + optional vLLM-ERNIE
-RUN uv pip install --python "$VENV/bin/python" \
+RUN uv pip install --python "$VENV/bin/python" --prerelease=allow \
       -r /opt/vllm-reqs/common.txt \
+      "mistral-common[image]>=2.0.0rc1" \
       "numba>=0.60" "grpcio>=1.70" "grpcio-reflection>=1.70" "packaging>=24.2" scipy gguf \
     && uv pip install --python "$VENV/bin/python" --no-deps /opt/wheels/vllm-*.whl \
     && if [ "$INSTALL_VLLM_ERNIE" = "1" ]; then \

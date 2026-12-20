@@ -4,7 +4,7 @@
 
 Environment variables:
   ROLE           : head | worker | single (default: single)
-  PROFILE        : qwen4bf16 | qwen4 | kimi31reap | glm53reap | ling31 | ling31air | qwen38 | ernie55 | glm53 | hy4 | ds41 | inkling2 | custom
+  PROFILE        : nemochonk | glimmer15 | qwen4bf16 | qwen4 | kimi31reap | glm53reap | ling31 | ling31air | qwen38 | ernie55 | glm53 | hy4 | ds41 | inkling2 | custom
   MODEL_PATH     : Path inside container (e.g. /models/GLM-5.3-REAP25-MLX-4bit)
   DRAFT_MODEL_PATH : Optional draft/speculator path (e.g. /models/GLM-5.3-DSpark)
   SERVED_NAME    : Optional override for --served-model-name
@@ -30,6 +30,66 @@ import sys
 
 # Pre-tuned gfx1151 profiles matching README.md & scripts/serve_hermes.sh
 PROFILES: dict[str, dict] = {
+    "nemochonk": {
+        "name": "nemochonk-nano-95b-strix",
+        "env": {
+            "VLLM_STRIX_LOAD_CLONE": "0",
+            "VLLM_STRIX_LMHEAD_W8": "1",
+            "VLLM_STRIX_W8_PAD": "1",
+            "VLLM_STRIX_NEMOCHONK": "1",
+            "VLLM_STRIX_NEMOCHONK_DRAFT_LMHEAD": "w4",
+            "VLLM_STRIX_NEMOCHONK_LOCAL_ARGMAX": "1",
+            "VLLM_STRIX_NEMOCHONK_SPARSE_MQA_HIP": "1",
+            "VLLM_STRIX_NEMOCHONK_DENSE_W8": "w8",
+            "VLLM_STRIX_NEMOCHONK_GATE_BF16": "1",
+            "VLLM_STRIX_USB4_FUSED_MAX": "32768",
+            "VLLM_STRIX_MX_MAX_T": "8",
+            "VLLM_STRIX_PREFILL_AR_PIPE": "1",
+            "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "256",
+        },
+        "args": [
+            "--config-format", "mistral",
+            "--tokenizer-mode", "mistral",
+            "--load-format", "mistral",
+            "--dtype", "bfloat16",
+            "--max-model-len", "1048576",
+            "--max-num-seqs", "4",
+            "--max-num-batched-tokens", "8192",
+            "--kv-cache-memory-bytes", "17179869184",
+            "--limit-mm-per-prompt", '{"image":16}',
+            "--mm-encoder-attn-backend", "TRITON_ATTN",
+            "--safetensors-load-strategy", "lazy",
+            "--enable-auto-tool-choice",
+            "--tool-call-parser", "mistral",
+            "--reasoning-parser", "mistral",
+            "--compilation-config", '{"mode":3,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}',
+            "--speculative-config", '{"method":"mtp","num_speculative_tokens":3}',
+        ],
+    },
+    "glimmer15": {
+        "name": "muse-glimmer-1.5-30b-strix",
+        "env": {
+            "VLLM_STRIX_LOAD_CLONE": "0",
+            "VLLM_STRIX_GLIMMER_OPT": "w8",
+            "VLLM_STRIX_PREFILL_AR_PIPE": "1",
+        },
+        "args": [
+            "--dtype", "bfloat16",
+            "--kv-cache-dtype", "bfloat16",
+            "--max-model-len", "1048576",
+            "--max-num-seqs", "16",
+            "--max-num-batched-tokens", "8192",
+            "--kv-cache-memory-bytes", "17179869184",
+            "--limit-mm-per-prompt", '{"image":16,"video":2}',
+            "--mm-encoder-attn-backend", "TRITON_ATTN",
+            "--safetensors-load-strategy", "lazy",
+            "--generation-config", "auto",
+            "--enable-auto-tool-choice",
+            "--tool-call-parser", "muse_glimmer",
+            "--reasoning-parser", "muse_glimmer",
+        ],
+        "spec_template": '{"method":"dflash","model":"{draft}","num_speculative_tokens":15,"enable_adaptive_verification":false}',
+    },
     "qwen4bf16": {
         "name": "qwen4-35b-a3b-strix",
         "tokenizer_subdir": "tokenizer-compat",

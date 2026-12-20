@@ -48,6 +48,8 @@ Use this table to verify whether a user's requested model fits BEFORE downloadin
 
 | Profile (`PROFILE=`) | Model | Disk Size | Fits `1 × 128 GiB` | Fits `2 × 128 GiB` (Strix Halo) | Fits `2 × 192 GiB` (Gorgon Halo) |
 |---|---|---:|:---:|:---:|:---:|
+| `nemochonk` | [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) *(MXFP4+MXFP8+W8, MTP k=3, 1M ctx)* | 59 GiB | **Yes (`ROLE=single`)** | **Yes** *(30 GiB/node, 16 GiB KV)* | **Yes** *(30 GiB/node, 140 GiB free, 2.85M KV tok)* |
+| `glimmer15` | [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) + [`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant) *(W8/Q4KM/BF16, DFlash-2, 1M ctx)* | 56 + 5.2 GiB | **Yes (`ROLE=single`)** | **Yes** *(16–31 GiB/node)* | **Yes** *(16–31 GiB/node, 140–155 GiB free)* |
 | `qwen4` | `RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2` | 44 + 0.7 GiB | **Yes (`ROLE=single`)** | **Yes** *(16–32 GiB KV)* | **Yes** *(32 GiB KV, 109 GiB free/node)* |
 | `qwen4bf16` | `Qwen/Qwen4-35B-A3B` (100% lossless BF16) + `RadixArk/Qwen4-35B-A3B-Dflash2` | 106 + 0.7 GiB | No *(>110 GiB w/ KV)* | **Yes** *(auto-trims KV to 8 GiB)* | **Yes** *(32 GiB KV, 71 GiB free/node)* |
 | `ling31air` | `inclusionAI/LingSante-3.1-air-VL-MXFP4` (+ opt. `manateelazycat/LingSante-3.1-air-VL-MTP-Overlay`) | 64.8 (+ 1.6) GiB | **Yes (`ROLE=single`)** | **Yes** *(16–32 GiB KV)* | **Yes** *(32 GiB KV, 107 GiB free/node, 3.12M KV tok)* |
