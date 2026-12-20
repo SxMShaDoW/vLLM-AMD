@@ -46,7 +46,25 @@ def _w4_linear(
         x2 = x2.contiguous()
     M = x2.shape[0]
     bf16 = x.dtype == torch.bfloat16
-    if M <= GEMV_MAX_M:
+    if (
+        bf16
+        and 4 <= M <= 32
+        and group == 128
+        and K % 128 == 0
+        and zmode in (0, 1, 2)
+        and os.environ.get("VLLM_STRIX_DENSE_WMMA", "1") != "0"
+    ):
+        out = torch.empty((M, N), dtype=x.dtype, device=x.device)
+        if x2.stride(0) % 8 != 0:
+            x2 = x2.contiguous()
+        x_gsum = torch.empty((M, K // 128), dtype=torch.float32, device=x.device)
+        cfg = 0 if (N <= 3072 or K <= 2048) else 1
+        _C.w4_g128_wmma_bf16(
+            x2.data_ptr(), x2.stride(0), x_gsum.data_ptr(),
+            w.data_ptr(), w.stride(0), scales.data_ptr(), _ptr(zeros), zmode,
+            _ptr(bias), out.data_ptr(), N, M, N, K, cfg, _stream(),
+        )
+    elif M <= GEMV_MAX_M:
         out = torch.empty((M, N), dtype=x.dtype, device=x.device)
         if M > 0:
             x_f16 = bf16 and M >= 2
@@ -244,7 +262,21 @@ def _w8_linear(
         x2 = x2.contiguous()
     M = x2.shape[0]
     bf16 = x.dtype == torch.bfloat16
-    if M <= W8_GEMV_MAX_M:
+    if (
+        bf16
+        and fmt == 1
+        and smode == 1
+        and K % 32 == 0
+        and 5 <= M <= 32
+        and os.environ.get("VLLM_STRIX_DENSE_WMMA", "1") != "0"
+    ):
+        out = torch.empty((M, N), dtype=x.dtype, device=x.device)
+        cfg = 1 if (N <= 3072 or M > 16) else 0
+        _C.w8_i8_wmma_bf16(
+            x2.data_ptr(), x2.stride(0), w.data_ptr(), w.stride(0),
+            scale.data_ptr(), _ptr(bias), out.data_ptr(), N, M, N, K, cfg, _stream(),
+        )
+    elif M <= W8_GEMV_MAX_M:
         out = torch.empty((M, N), dtype=x.dtype, device=x.device)
         if M > 0:
             _C.w8_gemv(x2.data_ptr(), x2.stride(0), w.data_ptr(), fmt, scale.data_ptr(), smode, bn, bk, _ptr(bias),
@@ -1444,3 +1476,139 @@ def _engram_wait_fake(reader_id, table, T, out) -> None:
 
 direct_register_custom_op("engram_wait", _engram_wait, mutates_args=["out"],
                           fake_impl=_engram_wait_fake, target_lib=strix_lib)
+
+
+# ------------------------------------------------------------------------------------------
+# Pipelined RowParallelLinear + USB4 all-reduce for prefill overlap (M >= MIN_M, eager only).
+# On decode or graph capture, runs normal single GEMM + all-reduce with zero extra overhead.
+# On prefill (e.g. 4K-8K chunks), splits M into 4 micro-slices so slice i's USB4 all-reduce
+# runs asynchronously on a dedicated comm stream (single-block wait, zero CU hogging) while
+# slice i+1 computes its GEMM on the main stream (bit-exact, works with ROCM_SEGMENTED_ATTN).
+_PIPE_COMM_STREAM: torch.cuda.Stream | None = None
+_PIPE_MIN_M = int(os.environ.get("VLLM_STRIX_PREFILL_AR_PIPE_MIN_M", "2048"))
+_PIPE_CHUNKS = int(os.environ.get("VLLM_STRIX_PREFILL_AR_PIPE_CHUNKS", "4"))
+_PIPE_DTYPES = {torch.bfloat16: 0, torch.float16: 1, torch.float32: 2}
+
+
+def _pipe_ar_bf16_weight(x2: torch.Tensor, w_bf16: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor | None:
+    """If prefill USB4 AR pipelining applies, execute 4-chunk overlapped GEMM+AR; else None."""
+    global _PIPE_COMM_STREAM
+    M = x2.shape[0]
+    if M < _PIPE_MIN_M or _PIPE_CHUNKS < 2 or torch.cuda.is_current_stream_capturing():
+        return None
+    dt = _PIPE_DTYPES.get(x2.dtype)
+    if dt is None:
+        return None
+    from vllm.distributed.parallel_state import get_tp_group
+
+    tp = get_tp_group()
+    comm = getattr(tp, "device_communicator", None)
+    ch = getattr(comm, "_usb4", None)
+    if ch is None:
+        return None
+    cur = torch.cuda.current_stream(x2.device)
+    if _PIPE_COMM_STREAM is None:
+        _PIPE_COMM_STREAM = torch.cuda.Stream(device=x2.device)
+    cstream = _PIPE_COMM_STREAM
+    # Ensure comm stream sees any prior collective that ran on another stream.
+    prev = getattr(comm, "_last_stream", None)
+    if prev is not None and prev.cuda_stream != cur.cuda_stream:
+        cur.wait_stream(prev)
+    N = w_bf16.shape[0]
+    out = torch.empty((M, N), dtype=x2.dtype, device=x2.device)
+    out.record_stream(cstream)
+    chunks = _PIPE_CHUNKS
+    step = (M + chunks - 1) // chunks
+    keep_alive: list[torch.Tensor] = []
+    for c in range(chunks):
+        r0 = c * step
+        if r0 >= M:
+            break
+        r1 = min(M, r0 + step)
+        yc = torch.nn.functional.linear(x2[r0:r1], w_bf16, bias).contiguous()
+        ev = torch.cuda.Event()
+        ev.record(cur)
+        cstream.wait_event(ev)
+        yc.record_stream(cstream)
+        keep_alive.append(yc)
+        ch.all_reduce(
+            out[r0:r1].data_ptr(), yc.data_ptr(), yc.numel(), dt, cstream.cuda_stream, True
+        )
+    cur.wait_stream(cstream)
+    comm._last_stream = cur
+    del keep_alive
+    return out
+
+
+def _row_bf16_ar(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+    K = x.shape[-1]
+    N = w.shape[0]
+    x2 = x.reshape(-1, K)
+    piped = _pipe_ar_bf16_weight(x2, w, bias)
+    if piped is not None:
+        return piped.reshape(x.shape[:-1] + (N,))
+    from vllm.distributed import tensor_model_parallel_all_reduce
+
+    y = torch.nn.functional.linear(x2, w, bias)
+    return tensor_model_parallel_all_reduce(y).reshape(x.shape[:-1] + (N,))
+
+
+def _row_bf16_ar_fake(x, w, bias):
+    return torch.empty(x.shape[:-1] + (w.shape[0],), dtype=x.dtype, device=x.device)
+
+
+direct_register_custom_op("row_bf16_ar", _row_bf16_ar, fake_impl=_row_bf16_ar_fake, target_lib=strix_lib)
+
+
+def _row_w8_ar(
+    x: torch.Tensor, w: torch.Tensor, fmt: int, scale: torch.Tensor, smode: int, bn: int, bk: int,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    K = x.shape[-1]
+    N = w.shape[0]
+    x2 = x.reshape(-1, K)
+    if x2.shape[0] >= _PIPE_MIN_M and not torch.cuda.is_current_stream_capturing():
+        bf16 = x.dtype == torch.bfloat16
+        wd = _get_w8_scratch(N, K, x.dtype, x.device)
+        _C.w8_dequant(w.data_ptr(), fmt, scale.data_ptr(), smode, bn, bk, wd.data_ptr(), N, K, bf16, _stream(), w.stride(0))
+        piped = _pipe_ar_bf16_weight(x2, wd, bias)
+        if piped is not None:
+            return piped.reshape(x.shape[:-1] + (N,))
+    from vllm.distributed import tensor_model_parallel_all_reduce
+
+    y = _w8_linear(x, w, fmt, scale, smode, bn, bk, bias)
+    return tensor_model_parallel_all_reduce(y)
+
+
+def _row_w8_ar_fake(x, w, fmt, scale, smode, bn, bk, bias):
+    return torch.empty(x.shape[:-1] + (w.shape[0],), dtype=x.dtype, device=x.device)
+
+
+direct_register_custom_op("row_w8_ar", _row_w8_ar, fake_impl=_row_w8_ar_fake, target_lib=strix_lib)
+
+
+def _row_w4_ar(
+    x: torch.Tensor, w: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor | None, zmode: int, group: int,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    K = x.shape[-1]
+    N = w.shape[0]
+    x2 = x.reshape(-1, K)
+    if x2.shape[0] >= _PIPE_MIN_M and not torch.cuda.is_current_stream_capturing():
+        bf16 = x.dtype == torch.bfloat16
+        wd = _get_w8_scratch(N, K, x.dtype, x.device)
+        _C.w4_dequant(w.data_ptr(), scales.data_ptr(), _ptr(zeros), zmode, wd.data_ptr(), N, K, group, bf16, _stream(), w.stride(0))
+        piped = _pipe_ar_bf16_weight(x2, wd, bias)
+        if piped is not None:
+            return piped.reshape(x.shape[:-1] + (N,))
+    from vllm.distributed import tensor_model_parallel_all_reduce
+
+    y = _w4_linear(x, w, scales, zeros, zmode, group, bias)
+    return tensor_model_parallel_all_reduce(y)
+
+
+def _row_w4_ar_fake(x, w, scales, zeros, zmode, group, bias):
+    return torch.empty(x.shape[:-1] + (w.shape[0],), dtype=x.dtype, device=x.device)
+
+
+direct_register_custom_op("row_w4_ar", _row_w4_ar, fake_impl=_row_w4_ar_fake, target_lib=strix_lib)

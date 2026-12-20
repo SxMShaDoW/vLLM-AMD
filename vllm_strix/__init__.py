@@ -78,6 +78,9 @@ def register_general() -> None:
     from vllm_strix import ernie55
 
     ernie55.register()
+    from vllm_strix import glimmer
+
+    glimmer.register()
 
 
 def _patch_distributed_timeout() -> None:

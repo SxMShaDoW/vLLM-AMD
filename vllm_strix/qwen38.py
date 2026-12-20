@@ -863,6 +863,8 @@ def _patch_qwen4_dense_w8() -> None:
         @wraps(orig_init)
         def init(self, *args, **kwargs):
             orig_init(self, *args, **kwargs)
+            if is_dflash and os.environ.get("VLLM_STRIX_GLIMMER_OPT", "off").strip().lower() not in ("", "off"):
+                return
             n_w8, n_bf = _convert_linears(self, is_dflash=is_dflash)
             if n_w8 or n_bf:
                 logger.info(

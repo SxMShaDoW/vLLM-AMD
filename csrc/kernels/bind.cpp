@@ -758,6 +758,33 @@ void bind(py::module_& m) {
         moe_w4a4_mxfp4(p, S(stream));
       },
       "Rotated W4A4 (IU4 x IU4 WMMA) grouped MXFP4 MoE prefill (derived from Strix Engine / Kirei).");
+  m.def(
+      "w8_i8_wmma_bf16",
+      [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t w, std::int64_t ldw, std::uintptr_t scale,
+         std::uintptr_t bias, std::uintptr_t out, std::int64_t out_stride, int M, int N, int K, int cfg,
+         std::uintptr_t stream) {
+        w8_i8_wmma_bf16(P<const std::uint16_t>(x), x_stride, P<const std::uint8_t>(w), ldw, P<const float>(scale),
+                        P<const std::uint16_t>(bias), P<std::uint16_t>(out), out_stride, M, N, K, cfg, S(stream));
+      },
+      "Single-pass RDNA 3.5 WMMA W8A16 (INT8 per-channel) for M = 1..32, bf16.",
+      pybind11::arg("x"), pybind11::arg("x_stride"), pybind11::arg("w"), pybind11::arg("ldw"),
+      pybind11::arg("scale"), pybind11::arg("bias"), pybind11::arg("out"), pybind11::arg("out_stride"),
+      pybind11::arg("M"), pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("cfg") = 0,
+      pybind11::arg("stream") = 0);
+  m.def(
+      "w4_g128_wmma_bf16",
+      [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t x_gsum, std::uintptr_t w, std::int64_t ldw,
+         std::uintptr_t scales, std::uintptr_t zeros, int zmode, std::uintptr_t bias, std::uintptr_t out,
+         std::int64_t out_stride, int M, int N, int K, int cfg, std::uintptr_t stream) {
+        w4_g128_wmma_bf16(P<const std::uint16_t>(x), x_stride, P<float>(x_gsum), P<const std::uint8_t>(w), ldw,
+                          P<const std::uint16_t>(scales), P<const std::uint8_t>(zeros), zmode,
+                          P<const std::uint16_t>(bias), P<std::uint16_t>(out), out_stride, M, N, K, cfg, S(stream));
+      },
+      "Single-pass RDNA 3.5 WMMA W4A16 (INT4 g128) for M = 1..32, bf16.",
+      pybind11::arg("x"), pybind11::arg("x_stride"), pybind11::arg("x_gsum"), pybind11::arg("w"),
+      pybind11::arg("ldw"), pybind11::arg("scales"), pybind11::arg("zeros"), pybind11::arg("zmode"),
+      pybind11::arg("bias"), pybind11::arg("out"), pybind11::arg("out_stride"), pybind11::arg("M"),
+      pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("cfg") = 0, pybind11::arg("stream") = 0);
 }
 
 }  // namespace strix_kernels

@@ -375,18 +375,36 @@ case "${1:-}" in
       export VPY=/home/caf/vllm-main-venv/bin/python
       export VLLM_STRIX_USB4_LOAD=${GLIMMER15_USB4_LOAD:-1}
       export VLLM_STRIX_LOAD_CLONE=0
+      # GLIMMER15_OPT: w8 (default: near-lossless Q8 W8A16 WMMA, 0.0019 KLD), lossless (100% BF16 target + W8 draft),
+      # q4km (calibrated GPTQ INT4 MLP + W8 attn/lm_head), gptq (full calibrated GPTQ INT4), w4 (RTN), or off.
+      if [ "${GLIMMER15_OPT:-w8}" = gptq ]; then
+        export VLLM_STRIX_GLIMMER_OPT=gptq:/home/caf/vllm-strix/bench/glimmer15/gptq
+      elif [ "${GLIMMER15_OPT:-w8}" = q4km ]; then
+        export VLLM_STRIX_GLIMMER_OPT=q4km:/home/caf/vllm-strix/bench/glimmer15/gptq
+      else
+        export VLLM_STRIX_GLIMMER_OPT=${GLIMMER15_OPT:-w8}
+      fi
+      [ -n "${GLIMMER15_DRAFT_OPT:-}" ] && export VLLM_STRIX_GLIMMER_DRAFT_OPT=$GLIMMER15_DRAFT_OPT
+      [ -n "${GLIMMER15_LMHEAD_OPT:-}" ] && export VLLM_STRIX_GLIMMER_LMHEAD_OPT=$GLIMMER15_LMHEAD_OPT
+      [ -n "${GLIMMER15_DRAFT_LMHEAD_OPT:-}" ] && export VLLM_STRIX_GLIMMER_DRAFT_LMHEAD_OPT=$GLIMMER15_DRAFT_LMHEAD_OPT
+      [ -n "${GLIMMER15_GPTQ_CALIB:-}" ] && export VLLM_STRIX_GLIMMER_GPTQ_CALIB=$GLIMMER15_GPTQ_CALIB
+      [ -n "${GLIMMER15_GPTQ_TOKENS:-}" ] && export VLLM_STRIX_GPTQ_TOKENS=$GLIMMER15_GPTQ_TOKENS
+      [ -n "${GLIMMER15_GPTQ_LAYERS_PER_PASS:-}" ] && export VLLM_STRIX_GPTQ_LAYERS_PER_PASS=$GLIMMER15_GPTQ_LAYERS_PER_PASS
+      export VLLM_STRIX_PREFILL_AR_PIPE=${GLIMMER15_PREFILL_PIPE:-1}
       export PYTORCH_HIP_ALLOC_CONF=${GLIMMER15_HIP_ALLOC_CONF:-expandable_segments:True}
       MODEL=$GLIMMER15
       ARGS="--served-model-name $NAME --dtype bfloat16 --kv-cache-dtype ${GLIMMER15_KV_DTYPE:-bfloat16} \
---max-model-len ${GLIMMER15_MAXLEN:-1048576} --max-num-seqs ${GLIMMER15_MAXSEQS:-16} --max-num-batched-tokens ${GLIMMER15_MNBT:-4096} \
+--max-model-len ${GLIMMER15_MAXLEN:-1048576} --max-num-seqs ${GLIMMER15_MAXSEQS:-16} --max-num-batched-tokens ${GLIMMER15_MNBT:-8192} \
 --kv-cache-memory-bytes ${GLIMMER15_KV_BYTES:-17179869184} \
---limit-mm-per-prompt '{\"image\":${GLIMMER15_IMAGES:-16},\"video\":${GLIMMER15_VIDEOS:-2}}' --mm-encoder-tp-mode data --mm-encoder-attn-backend ${GLIMMER15_MM_ATTN:-TRITON_ATTN} \
+--limit-mm-per-prompt '{\"image\":${GLIMMER15_IMAGES:-16},\"video\":${GLIMMER15_VIDEOS:-2}}' --mm-encoder-attn-backend ${GLIMMER15_MM_ATTN:-TRITON_ATTN} \
 --safetensors-load-strategy ${GLIMMER15_LOAD_STRAT:-lazy} --generation-config auto \
 --enable-auto-tool-choice --tool-call-parser muse_glimmer --reasoning-parser muse_glimmer --distributed-timeout-seconds 7200"
       GLIMMER15_SPEC_K=${GLIMMER15_SPEC_K:-15}
+      GLIMMER15_SPEC_ADAPTIVE=${GLIMMER15_SPEC_ADAPTIVE:-false}
       if [ "$GLIMMER15_SPEC_K" != 0 ] && [ -d "$GLIMMER15_DFLASH2" ]; then
-        ARGS="$ARGS --speculative-config '{\"method\":\"dflash\",\"model\":\"$GLIMMER15_DFLASH2\",\"num_speculative_tokens\":$GLIMMER15_SPEC_K}'"
+        ARGS="$ARGS --speculative-config '{\"method\":\"dflash\",\"model\":\"$GLIMMER15_DFLASH2\",\"num_speculative_tokens\":$GLIMMER15_SPEC_K,\"enable_adaptive_verification\":$GLIMMER15_SPEC_ADAPTIVE}'"
       fi
+      [ -n "${GLIMMER15_PROF_DIR:-}" ] && ARGS="$ARGS --profiler-config '{\"profiler\":\"torch\",\"torch_profiler_dir\":\"$GLIMMER15_PROF_DIR\",\"torch_profiler_with_stack\":false,\"torch_profiler_activities\":[\"CUDA\"]}'"
       [ -n "${GLIMMER15_EXTRA_ARGS:-}" ] && ARGS="$ARGS $GLIMMER15_EXTRA_ARGS"
     else
       mount_ro "$AWQ" || { log "sshfs mount failed"; exit 1; }

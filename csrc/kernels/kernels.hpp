@@ -433,6 +433,16 @@ void moe_w4a4_quantise_bf16(const std::uint16_t* x, std::int64_t x_stride,
                             int rows, int K_real, hipStream_t s);
 void moe_w4a4_mxfp4(const MoeW4A4& m, hipStream_t s);
 
+// Single-pass RDNA 3.5 WMMA dense W8A16 (INT8 per-channel) and W4A16 (INT4 g128) for M = 1..32.
+void w8_i8_wmma_bf16(const std::uint16_t* x, std::int64_t x_stride, const std::uint8_t* w, std::int64_t ldw,
+                     const float* scale, const std::uint16_t* bias, std::uint16_t* out, std::int64_t out_stride,
+                     int M, int N, int K, int cfg, hipStream_t s);
+void w4_g128_wmma_bf16(const std::uint16_t* x, std::int64_t x_stride, float* x_gsum,
+                       const std::uint8_t* w, std::int64_t ldw, const std::uint16_t* scales,
+                       const std::uint8_t* zeros, int zmode, const std::uint16_t* bias,
+                       std::uint16_t* out, std::int64_t out_stride, int M, int N, int K,
+                       int cfg, hipStream_t s);
+
 void bind(pybind11::module_& m);
 
 }  // namespace strix_kernels
