@@ -30,6 +30,7 @@ KIMI31REAP=/home/caf/models/Kimi-K3.1-Pro-REAP80-q6
 KIMI31REAP_DSPARK=/home/caf/models/Kimi-K3.1-Pro-DSpark
 GLIMMER15=/home/caf/models/Muse-Glimmer-1.5-30B
 GLIMMER15_DFLASH2=/home/caf/models/Muse-Glimmer-1.5-30B-assistant
+NEMOCHONK=/home/caf/models/NemoChonk-Nano-95B-A7B-Preview
 NAME=qwen3-235b-a22b-strix
 LOGDIR=/home/caf/vllm-strix/bench/serve
 mkdir -p "$LOGDIR"
@@ -406,6 +407,41 @@ case "${1:-}" in
       fi
       [ -n "${GLIMMER15_PROF_DIR:-}" ] && ARGS="$ARGS --profiler-config '{\"profiler\":\"torch\",\"torch_profiler_dir\":\"$GLIMMER15_PROF_DIR\",\"torch_profiler_with_stack\":false,\"torch_profiler_activities\":[\"CUDA\"]}'"
       [ -n "${GLIMMER15_EXTRA_ARGS:-}" ] && ARGS="$ARGS $GLIMMER15_EXTRA_ARGS"
+    elif [ "$variant" = nemochonk ]; then
+      NAME=${NEMOCHONK_NAME:-nemochonk-nano-95b-strix}
+      export VPY=/home/caf/vllm-main-venv/bin/python
+      export VLLM_ROCM_USE_AITER=0
+      export VLLM_STRIX_USB4_LOAD=${NEMOCHONK_USB4_LOAD:-1}
+      export VLLM_STRIX_LOAD_CLONE=0
+      export VLLM_STRIX_LMHEAD_W8=${NEMOCHONK_LMHEAD_W8:-1}
+      export VLLM_STRIX_W8_PAD=${NEMOCHONK_W8_PAD:-1}
+      export VLLM_STRIX_NEMOCHONK=${NEMOCHONK_OPT:-1}
+      export VLLM_STRIX_NEMOCHONK_DRAFT_LMHEAD=${NEMOCHONK_DRAFT_LMHEAD:-w4}
+      export VLLM_STRIX_NEMOCHONK_LOCAL_ARGMAX=${NEMOCHONK_LOCAL_ARGMAX:-1}
+      export VLLM_STRIX_NEMOCHONK_SPARSE_MQA_HIP=${NEMOCHONK_SPARSE_MQA_HIP:-1}
+      export VLLM_STRIX_NEMOCHONK_DENSE_W8=${NEMOCHONK_DENSE_W8:-w8}
+      export VLLM_STRIX_NEMOCHONK_GATE_BF16=${NEMOCHONK_GATE_BF16:-1}
+      export VLLM_STRIX_USB4_FUSED_MAX=${NEMOCHONK_USB4_FUSED_MAX:-32768}
+      export VLLM_STRIX_MX_MAX_T=${NEMOCHONK_MX_MAX_T:-8}
+      export VLLM_STRIX_PREFILL_AR_PIPE=${NEMOCHONK_PREFILL_PIPE:-1}
+      [ -n "${NEMOCHONK_MOE_CFG:-}" ] && export VLLM_STRIX_MOE_WMMA_CFG=$NEMOCHONK_MOE_CFG
+      [ -n "${NEMOCHONK_MOE_W4A4:-}" ] && export VLLM_STRIX_MOE_W4A4=$NEMOCHONK_MOE_W4A4
+      export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=${NEMOCHONK_INDEXER_LOGITS_MB:-256}
+      export PYTORCH_HIP_ALLOC_CONF=${NEMOCHONK_HIP_ALLOC_CONF:-expandable_segments:True}
+      MODEL=$NEMOCHONK
+      ARGS="--served-model-name $NAME --config-format mistral --tokenizer-mode mistral --load-format mistral \
+--dtype bfloat16 --max-model-len ${NEMOCHONK_MAXLEN:-1048576} --max-num-seqs ${NEMOCHONK_MAXSEQS:-4} \
+--max-num-batched-tokens ${NEMOCHONK_MNBT:-8192} --kv-cache-memory-bytes ${NEMOCHONK_KV_BYTES:-17179869184} \
+--limit-mm-per-prompt '{\"image\":${NEMOCHONK_IMAGES:-16}}' --mm-encoder-attn-backend ${NEMOCHONK_MM_ATTN:-TRITON_ATTN} \
+--safetensors-load-strategy ${NEMOCHONK_LOAD_STRAT:-lazy} \
+--enable-auto-tool-choice --tool-call-parser mistral --reasoning-parser mistral --distributed-timeout-seconds 7200"
+      [ "${NEMOCHONK_TEXT_ONLY:-0}" = 1 ] && ARGS="$ARGS --language-model-only"
+      NEMOCHONK_COMP_CFG=${NEMOCHONK_COMP_CFG:-'{"mode":3,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}'}
+      [ "$NEMOCHONK_COMP_CFG" != none ] && ARGS="$ARGS --compilation-config '$NEMOCHONK_COMP_CFG'"
+      NEMOCHONK_SPEC_K=${NEMOCHONK_SPEC_K:-3}
+      [ "$NEMOCHONK_SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":$NEMOCHONK_SPEC_K}'"
+      [ -n "${NEMOCHONK_PROF_DIR:-}" ] && ARGS="$ARGS --profiler-config '{\"profiler\":\"torch\",\"torch_profiler_dir\":\"$NEMOCHONK_PROF_DIR\",\"torch_profiler_with_stack\":false,\"torch_profiler_activities\":[\"CUDA\"]}'"
+      [ -n "${NEMOCHONK_EXTRA_ARGS:-}" ] && ARGS="$ARGS $NEMOCHONK_EXTRA_ARGS"
     else
       mount_ro "$AWQ" || { log "sshfs mount failed"; exit 1; }
       export VLLM_STRIX_MOE_SPLIT=1
@@ -444,5 +480,5 @@ case "${1:-}" in
     TAG=serve LOGDIR=$LOGDIR scripts/strix_pair.sh down
     log "stopped"
     ;;
-  *) echo "usage: $0 up [w4|dwq|ds41|ds41-1214|hy4|glm53|glm53reap|qwen38|qwen4|qwen4bf16|qwen4abl|glimmer15|ernie55|ling31|ling31air|kimi31reap] | down"; exit 2 ;;
+  *) echo "usage: $0 up [w4|dwq|ds41|ds41-1214|hy4|glm53|glm53reap|qwen38|qwen4|qwen4bf16|qwen4abl|glimmer15|nemochonk|ernie55|ling31|ling31air|kimi31reap] | down"; exit 2 ;;
 esac

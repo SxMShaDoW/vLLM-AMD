@@ -141,6 +141,167 @@ __device__ inline float apply_mx_act(float g, float u, float limit, float situ_b
   return g / (1.f + __expf(-g)) * u;
 }
 
+__device__ inline float apply_clamped_relu2(float x, float limit, bool model_bf16) {
+  if (x <= 0.f) return 0.f;
+  const float c = limit > 0.f ? round_model(limit * tanhf(x / limit), model_bf16) : x;
+  return c > 0.f ? c * c : 0.f;
+}
+
+// Non-gated up + clamped squared-ReLU + routing weight (Mistral 5 NemoChonk): w1 [E][I][H/2].
+template <int LPR, int INF>
+__global__ __launch_bounds__(kThreads) void moe_mx_up_relu2_kernel(
+    const std::uint16_t* __restrict__ x, std::int64_t x_stride, bool x_bf16, const std::int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_w, const std::int32_t* __restrict__ expert_map, int top_k,
+    const std::uint8_t* __restrict__ w1, const std::uint8_t* __restrict__ s1, _Float16* __restrict__ inter, int I,
+    int H, float limit, bool model_bf16) {
+  extern __shared__ uint4 xs_dyn[];
+  const int pair = blockIdx.y;
+  int e = topk_ids[pair];
+  if (expert_map) e = e < 0 ? -1 : expert_map[e];
+  constexpr int rows_per_block = (kThreads / 32) * (32 / LPR);
+  const int lane = threadIdx.x % LPR;
+  const int i = blockIdx.x * rows_per_block + threadIdx.x / LPR;
+  _Float16* dst = inter + static_cast<std::int64_t>(pair) * I;
+  if (e < 0) {
+    if (i < I && lane == 0) dst[i] = static_cast<_Float16>(0.f);
+    return;
+  }
+  _Float16* xs = reinterpret_cast<_Float16*>(xs_dyn);
+  const std::uint16_t* xr = x + static_cast<std::int64_t>(pair / top_k) * x_stride;
+  for (int k = threadIdx.x; k < H; k += kThreads)
+    xs[k] = x_bf16 ? static_cast<_Float16>(bf16_to_f(xr[k])) : __builtin_bit_cast(_Float16, xr[k]);
+  __syncthreads();
+  if (i >= I) return;
+  const std::int64_t rb = H / 2, sb = H / 32;
+  const std::uint8_t* we = w1 + static_cast<std::int64_t>(e) * I * rb;
+  const std::uint8_t* se = s1 + static_cast<std::int64_t>(e) * I * sb;
+  const std::uint8_t* wr[1] = {we + static_cast<std::int64_t>(i) * rb};
+  const std::uint8_t* sr[1] = {se + static_cast<std::int64_t>(i) * sb};
+  float acc[1] = {0.f};
+  rows_dot<1, LPR, INF>(wr, sr, H, xs, lane, acc);
+  const float v0 = reduce_lanes<LPR>(acc[0]);
+  if (lane == 0) {
+    const float v = round_model(v0, model_bf16);
+    const float a = apply_clamped_relu2(v, limit, model_bf16) * (topk_w ? topk_w[pair] : 1.f);
+    dst[i] = static_cast<_Float16>(round_model(a, model_bf16));
+  }
+}
+
+// Deduplicated non-gated up + clamped squared-ReLU for 2 <= T <= 8 (e.g. MTP k=3 verify: T=4, pairs=40).
+template <int LPR, int INF, int W64 = 1>
+__global__ __launch_bounds__(kThreads) void moe_mx_up_relu2_dedup_kernel(
+    const _Float16* __restrict__ xf16, const std::int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_w, const std::int32_t* __restrict__ expert_map, int top_k, int pairs,
+    const std::uint8_t* __restrict__ w1, const std::uint8_t* __restrict__ s1, _Float16* __restrict__ inter, int I,
+    int H, float limit, bool model_bf16) {
+  const int pair = blockIdx.y;
+  const int lane32 = threadIdx.x & 31;
+  int e0 = -2, e1 = -2, e2 = -2, e3 = -2;
+  if (lane32 < pairs) {
+    int t = topk_ids[lane32];
+    e0 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+  }
+  if (pairs > 32 && lane32 + 32 < pairs) {
+    int t = topk_ids[lane32 + 32];
+    e1 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+  }
+  if constexpr (W64 == 2) {
+    if (pairs > 64 && lane32 + 64 < pairs) {
+      int t = topk_ids[lane32 + 64];
+      e2 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+    }
+    if (pairs > 96 && lane32 + 96 < pairs) {
+      int t = topk_ids[lane32 + 96];
+      e3 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+    }
+  }
+  int e;
+  if constexpr (W64 == 2) {
+    e = (pair < 32)   ? __shfl(e0, pair, 32)
+        : (pair < 64) ? __shfl(e1, pair - 32, 32)
+        : (pair < 96) ? __shfl(e2, pair - 64, 32)
+                      : __shfl(e3, pair - 96, 32);
+  } else {
+    e = (pair < 32) ? __shfl(e0, pair, 32) : __shfl(e1, pair - 32, 32);
+  }
+  constexpr int rows_per_block = (kThreads / 32) * (32 / LPR);
+  const int lane = threadIdx.x % LPR;
+  const int i = blockIdx.x * rows_per_block + threadIdx.x / LPR;
+  if (e < 0) {
+    if (i < I && lane == 0) inter[static_cast<std::int64_t>(pair) * I + i] = static_cast<_Float16>(0.f);
+    return;
+  }
+  std::uint64_t mask = static_cast<std::uint64_t>(__ballot(e0 == e)) & 0xFFFFFFFFull;
+  if (pairs > 32) mask |= (static_cast<std::uint64_t>(__ballot(e1 == e)) & 0xFFFFFFFFull) << 32;
+  std::uint64_t mask1 = 0ull;
+  if constexpr (W64 == 2) {
+    if (pairs > 64) mask1 = static_cast<std::uint64_t>(__ballot(e2 == e)) & 0xFFFFFFFFull;
+    if (pairs > 96) mask1 |= (static_cast<std::uint64_t>(__ballot(e3 == e)) & 0xFFFFFFFFull) << 32;
+    const bool earlier =
+        (pair < 64) ? ((mask & ((1ull << pair) - 1ull)) != 0ull)
+                    : (mask != 0ull || (mask1 & ((1ull << (pair - 64)) - 1ull)) != 0ull);
+    if (earlier || i >= I) return;
+  } else {
+    if ((mask & ((1ull << pair) - 1ull)) != 0ull || i >= I) return;
+  }
+
+  const std::int64_t rb = H / 2, sb = H / 32;
+  const std::uint8_t* wr = w1 + (static_cast<std::int64_t>(e) * I + i) * rb;
+  const std::uint8_t* sr = s1 + (static_cast<std::int64_t>(e) * I + i) * sb;
+  constexpr int kstep = LPR * kKPerLane;
+
+  constexpr int kDedupChunk = 8;
+  while (mask || (W64 == 2 && mask1)) {
+    int occ[kDedupChunk];
+    int chunk = 0;
+    while (mask && chunk < kDedupChunk) {
+      const int p = __ffsll(static_cast<long long>(mask)) - 1;
+      occ[chunk++] = p;
+      mask &= mask - 1ull;
+    }
+    if constexpr (W64 == 2) {
+      while (mask1 && chunk < kDedupChunk) {
+        const int p = 64 + (__ffsll(static_cast<long long>(mask1)) - 1);
+        occ[chunk++] = p;
+        mask1 &= mask1 - 1ull;
+      }
+    }
+    const _Float16* xp[kDedupChunk];
+    for (int c = 0; c < chunk; ++c) xp[c] = xf16 + static_cast<std::int64_t>(occ[c] / top_k) * H;
+    float av[kDedupChunk] = {0.f};
+    for (int kb = lane * kKPerLane; kb < H; kb += kstep * INF) {
+      uint4 wv[INF];
+#pragma unroll
+      for (int u = 0; u < INF; ++u) {
+        const int k0 = kb + u * kstep;
+        if (k0 < H) wv[u] = load_stream(wr + (k0 >> 1));
+      }
+#pragma unroll
+      for (int u = 0; u < INF; ++u) {
+        const int k0 = kb + u * kstep;
+        if (k0 < H) {
+          const float sc = e8m0_scale(sr[k0 >> 5]);
+          std::uint32_t pw[16];
+          decode32(wv[u], pw);
+          for (int c = 0; c < chunk; ++c) {
+            const std::uint32_t* x32 = reinterpret_cast<const std::uint32_t*>(xp[c] + k0);
+            av[c] += dot32_decoded(pw, x32) * sc;
+          }
+        }
+      }
+    }
+    for (int c = 0; c < chunk; ++c) {
+      const float v0 = reduce_lanes<LPR>(av[c]);
+      if (lane == 0) {
+        const int p = occ[c];
+        const float v = round_model(v0, model_bf16);
+        const float a = apply_clamped_relu2(v, limit, model_bf16) * (topk_w ? topk_w[p] : 1.f);
+        inter[static_cast<std::int64_t>(p) * I + i] = static_cast<_Float16>(round_model(a, model_bf16));
+      }
+    }
+  }
+}
+
 // gate_up + SwiGLU/SiTU-GLU + routing weight. One block = rows_per_block intermediate rows of one (token, slot).
 template <int LPR, int INF>
 __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_kernel(
@@ -557,6 +718,34 @@ __global__ __launch_bounds__(kThreads) void swiglu_clamp_kernel(const std::uint1
   inter[i] = f_to_bf16(apply_mx_act(g, u, limit, 0.f, 0.f));
 }
 
+// Clamped squared-ReLU for non-gated prefill MoE: c1 [rows][I] bf16 -> inter [rows][I] bf16 (in-place safe).
+__global__ __launch_bounds__(kThreads) void clamped_relu2_vec8_kernel(const std::uint16_t* __restrict__ c1,
+                                                                      std::uint16_t* __restrict__ inter,
+                                                                      std::int64_t nvec, float limit) {
+  const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * kThreads + threadIdx.x;
+  if (idx >= nvec) return;
+  const uint4 v = reinterpret_cast<const uint4*>(c1)[idx];
+  const std::uint32_t w[4] = {v.x, v.y, v.z, v.w};
+  std::uint32_t ow[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float x0 = bf16_to_f(static_cast<std::uint16_t>(w[j] & 0xFFFFu));
+    const float x1 = bf16_to_f(static_cast<std::uint16_t>(w[j] >> 16));
+    const std::uint16_t o0 = f_to_bf16(apply_clamped_relu2(x0, limit, true));
+    const std::uint16_t o1 = f_to_bf16(apply_clamped_relu2(x1, limit, true));
+    ow[j] = static_cast<std::uint32_t>(o0) | (static_cast<std::uint32_t>(o1) << 16);
+  }
+  reinterpret_cast<uint4*>(inter)[idx] = uint4{ow[0], ow[1], ow[2], ow[3]};
+}
+
+__global__ __launch_bounds__(kThreads) void clamped_relu2_kernel(const std::uint16_t* __restrict__ c1,
+                                                                 std::uint16_t* __restrict__ inter, std::int64_t n,
+                                                                 float limit) {
+  const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * kThreads + threadIdx.x;
+  if (i >= n) return;
+  inter[i] = f_to_bf16(apply_clamped_relu2(bf16_to_f(c1[i]), limit, true));
+}
+
 // 1-pass deterministic BF16 top-k combine for prefill MoE: c3 [T][top_k][H] -> out [T][H] bf16.
 // Sums in ascending slot order in fp32, rounded once to bf16, vectorized 8 bf16s (16 B) per thread.
 __global__ __launch_bounds__(kThreads) void moe_combine_bf16_vec8_kernel(const std::uint16_t* __restrict__ c3,
@@ -606,6 +795,30 @@ void launch_gu(const MoeMx& a, int pairs, hipStream_t s) {
                      a.H * sizeof(_Float16), s, a.x, a.x_stride, a.x_bf16, a.topk_ids, a.topk_w, a.expert_map,
                      a.top_k, a.w13, a.s13, reinterpret_cast<_Float16*>(a.inter), a.I, a.H, a.limit, a.situ_beta,
                      a.situ_linear_beta, a.model_bf16);
+}
+
+template <int LPR, int INF>
+void launch_up_relu2(const MoeMx& a, int pairs, hipStream_t s) {
+  constexpr int rpb = (kThreads / 32) * (32 / LPR);
+  hipLaunchKernelGGL((moe_mx_up_relu2_kernel<LPR, INF>), dim3((a.I + rpb - 1) / rpb, pairs), dim3(kThreads),
+                     a.H * sizeof(_Float16), s, a.x, a.x_stride, a.x_bf16, a.topk_ids, a.topk_w, a.expert_map,
+                     a.top_k, a.w13, a.s13, reinterpret_cast<_Float16*>(a.inter), a.I, a.H, a.limit, a.model_bf16);
+}
+
+template <int LPR, int INF>
+void launch_up_relu2_dedup(const MoeMx& a, int pairs, hipStream_t s) {
+  constexpr int rpb = (kThreads / 32) * (32 / LPR);
+  if (pairs <= 64) {
+    hipLaunchKernelGGL((moe_mx_up_relu2_dedup_kernel<LPR, INF, 1>), dim3((a.I + rpb - 1) / rpb, pairs),
+                       dim3(kThreads), 0, s, reinterpret_cast<const _Float16*>(a.down_part), a.topk_ids, a.topk_w,
+                       a.expert_map, a.top_k, pairs, a.w13, a.s13, reinterpret_cast<_Float16*>(a.inter), a.I, a.H,
+                       a.limit, a.model_bf16);
+  } else {
+    hipLaunchKernelGGL((moe_mx_up_relu2_dedup_kernel<LPR, INF, 2>), dim3((a.I + rpb - 1) / rpb, pairs),
+                       dim3(kThreads), 0, s, reinterpret_cast<const _Float16*>(a.down_part), a.topk_ids, a.topk_w,
+                       a.expert_map, a.top_k, pairs, a.w13, a.s13, reinterpret_cast<_Float16*>(a.inter), a.I, a.H,
+                       a.limit, a.model_bf16);
+  }
 }
 
 template <int LPR, int INF>
@@ -674,8 +887,15 @@ void moe_mxfp4(const MoeMx& a, hipStream_t s) {
     hipLaunchKernelGGL(x_to_f16_kernel, dim3((a.T * a.H + kThreads - 1) / kThreads), dim3(kThreads), 0, s, a.x,
                        a.x_stride, a.x_bf16, reinterpret_cast<_Float16*>(a.down_part), a.T, a.H);
     check("x_to_f16");
-    MX_DISPATCH(launch_gu_dedup, c.gu_lpr, c.gu_inf, a, pairs, s);
-    check("moe_mx_gate_up_dedup");
+    if (a.non_gated) {
+      const int gu_lpr = (!g_cfg_override && (a.H % 512 != 0) && (a.H % 256 == 0)) ? 8 : c.gu_lpr;
+      const int gu_inf = (!g_cfg_override && (a.H % 512 != 0) && (a.H % 256 == 0)) ? 4 : c.gu_inf;
+      MX_DISPATCH(launch_up_relu2_dedup, gu_lpr, gu_inf, a, pairs, s);
+      check("moe_mx_up_relu2_dedup");
+    } else {
+      MX_DISPATCH(launch_gu_dedup, c.gu_lpr, c.gu_inf, a, pairs, s);
+      check("moe_mx_gate_up_dedup");
+    }
     // For short intermediate rows (I <= 640, e.g. LingSante-3.1-flash I=640, LingSante-3.1-air-VL I=384),
     // dn_lpr=8 doubles active rows/wave and eliminates tail-lane waste (+6-11% faster, ~205 GB/s).
     const int dn_lpr = (!g_cfg_override && a.I <= 640) ? 8 : c.dn_lpr;
@@ -687,11 +907,22 @@ void moe_mxfp4(const MoeMx& a, hipStream_t s) {
     check("moe_mx_combine");
     return;
   }
-  // At T=1 with H >= 2560, whole-wave gu=(32, 2) streams sequentially without 2 KiB row aliasing (+6-25%).
-  const int gu_lpr = (!g_cfg_override && a.T == 1 && a.H >= 2560) ? 32 : c.gu_lpr;
-  const int gu_inf = (!g_cfg_override && a.T == 1 && a.H >= 2560) ? 2 : c.gu_inf;
-  MX_DISPATCH(launch_gu, gu_lpr, gu_inf, a, pairs, s);
-  check("moe_mx_gate_up");
+  if (a.non_gated) {
+    const int gu_lpr = (!g_cfg_override && (a.H % 512 != 0) && (a.H % 256 == 0))
+                           ? 8
+                           : ((!g_cfg_override && a.T == 1 && a.H >= 2560) ? 32 : c.gu_lpr);
+    const int gu_inf = (!g_cfg_override && (a.H % 512 != 0) && (a.H % 256 == 0))
+                           ? 4
+                           : ((!g_cfg_override && a.T == 1 && a.H >= 2560) ? 2 : c.gu_inf);
+    MX_DISPATCH(launch_up_relu2, gu_lpr, gu_inf, a, pairs, s);
+    check("moe_mx_up_relu2");
+  } else {
+    // At T=1 with H >= 2560, whole-wave gu=(32, 2) streams sequentially without 2 KiB row aliasing (+6-25%).
+    const int gu_lpr = (!g_cfg_override && a.T == 1 && a.H >= 2560) ? 32 : c.gu_lpr;
+    const int gu_inf = (!g_cfg_override && a.T == 1 && a.H >= 2560) ? 2 : c.gu_inf;
+    MX_DISPATCH(launch_gu, gu_lpr, gu_inf, a, pairs, s);
+    check("moe_mx_gate_up");
+  }
   int waves = c.dn_waves > 0 ? c.dn_waves : a.top_k;
   if (!g_cfg_override && a.T == 1 && a.I <= 640) waves = 4;
   waves = waves < 1 ? 1 : (waves > kThreads / 32 ? kThreads / 32 : waves);
@@ -711,6 +942,20 @@ void swiglu_clamp(const std::uint16_t* c1, std::uint16_t* inter, std::int64_t ro
                        0, s, c1, inter, rows, I, limit);
   }
   check("swiglu_clamp");
+}
+
+void clamped_relu2(const std::uint16_t* c1, std::uint16_t* inter, std::int64_t rows, int I, float limit, hipStream_t s) {
+  const std::int64_t n = rows * I;
+  if (n == 0) return;
+  if ((n & 7) == 0 && (((reinterpret_cast<std::uintptr_t>(c1) | reinterpret_cast<std::uintptr_t>(inter)) & 15u) == 0)) {
+    const std::int64_t nv = n >> 3;
+    hipLaunchKernelGGL(clamped_relu2_vec8_kernel, dim3(static_cast<unsigned>((nv + kThreads - 1) / kThreads)),
+                       dim3(kThreads), 0, s, c1, inter, nv, limit);
+  } else {
+    hipLaunchKernelGGL(clamped_relu2_kernel, dim3(static_cast<unsigned>((n + kThreads - 1) / kThreads)), dim3(kThreads),
+                       0, s, c1, inter, n, limit);
+  }
+  check("clamped_relu2");
 }
 
 void moe_combine_bf16(const std::uint16_t* c3, std::uint16_t* out, int T, int top_k, int H, hipStream_t s) {

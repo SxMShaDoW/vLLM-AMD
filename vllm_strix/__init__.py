@@ -81,6 +81,9 @@ def register_general() -> None:
     from vllm_strix import glimmer
 
     glimmer.register()
+    from vllm_strix import nemochonk
+
+    nemochonk.register()
 
 
 def _patch_distributed_timeout() -> None:
@@ -450,8 +453,18 @@ def _patch_weight_clone() -> None:
             if hf_weights_files:
                 base_dir = os.path.dirname(os.path.abspath(hf_weights_files[0]))
                 rmap_path = os.path.join(base_dir, ".strix_remote.json")
-                idx_path = os.path.join(base_dir, "model.safetensors.index.json")
-                if os.path.isfile(rmap_path) and os.path.isfile(idx_path):
+                idx_path = next(
+                    (
+                        p
+                        for p in (
+                            os.path.join(base_dir, "model.safetensors.index.json"),
+                            os.path.join(base_dir, "consolidated.safetensors.index.json"),
+                        )
+                        if os.path.isfile(p)
+                    ),
+                    None,
+                )
+                if os.path.isfile(rmap_path) and idx_path is not None:
                     with open(idx_path) as f:
                         wm = json.load(f).get("weight_map", {})
                     by_shard = defaultdict(list)
@@ -523,8 +536,12 @@ def _patch_weight_clone() -> None:
                 if mtp_start is None:
                     mtp_start = getattr(getattr(model, "config", None), "num_hidden_layers", None)
                 need_shards = set()
+                ckpt_used_fn = getattr(model, "is_checkpoint_tensor_used", None)
                 for k, shard in wm.items():
-                    if ("mtp" in k or "embed_tokens" in k or "word_embeddings" in k or "lm_head" in k or "shared_head" in k or "multimax" in k):
+                    if callable(ckpt_used_fn):
+                        if ckpt_used_fn(k):
+                            need_shards.add(shard)
+                    elif ("mtp" in k or "embed_tokens" in k or "word_embeddings" in k or "tok_embeddings" in k or "lm_head" in k or k == "output.weight" or "shared_head" in k or "multimax" in k):
                         need_shards.add(shard)
                     elif mtp_start is not None and ".layers." in k:
                         part = k.split(".layers.", 1)[1].split(".", 1)[0]

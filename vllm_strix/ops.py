@@ -267,7 +267,7 @@ def _w8_linear(
         and fmt == 1
         and smode == 1
         and K % 32 == 0
-        and 5 <= M <= 32
+        and ((9 <= M <= 32) if N > 3072 else (5 <= M <= 32))
         and os.environ.get("VLLM_STRIX_DENSE_WMMA", "1") != "0"
     ):
         out = torch.empty((M, N), dtype=x.dtype, device=x.device)
@@ -591,11 +591,13 @@ def _moe_wmma(
     swiglu_limit: float = 0.0,
     situ_beta: float = 0.0,
     situ_linear_beta: float = 0.0,
+    non_gated: bool = False,
 ) -> torch.Tensor:
     """bfmt 0: int4 NK4 (w13 [E][2I][H/2]); 1: fp8 block (w13 [E][2I][H]); 2: int8 per-channel;
     3: int3 NK3 (w13 = low plane [E][2I][H/4], w13_hi = high plane [E][2I][H/8], u8 zeros per group);
     4: int3 NK3 with a float bias per group (MLX affine, w13_bias / w2_bias), zeros unused.
     5: MXFP4 (E2M1 [E][N][K/2] + uint8 E8M0 [E][N][K/32], group 32); swiglu_limit > 0 clamps like DeepSeek.
+    non_gated: w13 is [E][I][H/2] with clamped squared-ReLU (Mistral 5 NemoChonk).
     cfg: tile configuration (csrc/kernels/moe_wmma.hip), -1 = pick from the batch."""
     from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
 
@@ -603,7 +605,7 @@ def _moe_wmma(
     top_k = topk_ids.shape[1]
     E = w13.shape[0]
     N13 = w13.shape[1]
-    I = N13 // 2
+    I = N13 if non_gated else (N13 // 2)
     if bfmt in (3, 4):  # w2 low plane [E][H][I/4]
         assert w13_hi is not None and w2_hi is not None
     if bfmt in (4, 7):
@@ -618,7 +620,7 @@ def _moe_wmma(
     s = _stream()
     bf16 = x.dtype == torch.bfloat16
     c1 = torch.empty((nv, N13), dtype=x.dtype, device=x.device)
-    inter = torch.empty((nv, I), dtype=x.dtype, device=x.device)
+    inter = c1 if non_gated else torch.empty((nv, I), dtype=x.dtype, device=x.device)
     tw = (topk_weights if topk_weights.dtype == torch.float32 else topk_weights.float()).contiguous()
     c3 = torch.empty((nv, H), dtype=x.dtype, device=x.device)
     ids32 = topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
@@ -667,7 +669,13 @@ def _moe_wmma(
             _C.moe_wmma(x.data_ptr(), x.stride(0), sid.data_ptr(), eid.data_ptr(), ntp_ptr, blocks, nv, top_k,
                         w13.data_ptr(), s13.data_ptr(), _ptr(z13), bfmt, zmode, group, bn, bk, 0, c1.data_ptr(),
                         c1.stride(0), N13, H, bf16, cg, s, _ptr(w13_hi), _ptr(w13_bias))
-    if situ_beta > 0:
+    if non_gated:
+        if bf16:
+            _C.clamped_relu2(c1.data_ptr(), inter.data_ptr(), nv, I, swiglu_limit, s)
+        else:
+            clamped = (swiglu_limit * torch.tanh(c1.float() / swiglu_limit)).to(c1.dtype) if swiglu_limit > 0 else c1
+            inter.copy_(torch.nn.functional.relu(clamped).square())
+    elif situ_beta > 0:
         torch.ops._C.situ_and_mul(inter, c1, float(situ_beta), -1.0 if situ_linear_beta <= 0 else float(situ_linear_beta))
     elif swiglu_limit != 0 and bf16:  # >0: DeepSeek pre-SiLU clamp; <0: SwigluStep post-SiLU clamp
         _C.swiglu_clamp(c1.data_ptr(), inter.data_ptr(), nv, I, swiglu_limit, s)
@@ -698,7 +706,7 @@ def _moe_wmma(
 
 def _moe_wmma_fake(x, topk_weights, topk_ids, w13, s13, z13, w2, s2, z2, expert_map, global_num_experts, bfmt, zmode,
                    group, bn, bk, cfg, w13_hi=None, w2_hi=None, w13_bias=None, w2_bias=None, swiglu_limit=0.0,
-                   situ_beta=0.0, situ_linear_beta=0.0):
+                   situ_beta=0.0, situ_linear_beta=0.0, non_gated=False):
     return torch.empty_like(x)
 
 
@@ -777,6 +785,7 @@ def _moe_mxfp4(
     limit: float,
     situ_beta: float = 0.0,
     situ_linear_beta: float = 0.0,
+    non_gated: bool = False,
 ) -> torch.Tensor:
     T, H = x.shape
     top_k = topk_ids.shape[1]
@@ -797,12 +806,13 @@ def _moe_mxfp4(
               if (MX_DEDUP and 2 <= T <= 8 and T * top_k <= 128) else None)
         _C.moe_mxfp4(x.data_ptr(), x.stride(0), bf, ids.data_ptr(), tw.data_ptr(), _ptr(emap), T, top_k,
                      w13.data_ptr(), s13.data_ptr(), w2.data_ptr(), s2.data_ptr(), inter.data_ptr(), out.data_ptr(),
-                     out.stride(0), 1 if bf else 0, I, H, limit, bf, _stream(), _ptr(dp), situ_beta, situ_linear_beta)
+                     out.stride(0), 1 if bf else 0, I, H, limit, bf, _stream(), _ptr(dp), situ_beta, situ_linear_beta,
+                     non_gated)
         return out
     if MX_WMMA:  # prefill: grouped WMMA GEMM, E2M1 widened in registers, E8M0 per 32 folded into f32
         return torch.ops.strix.moe_wmma(x, tw, ids, w13, s13, None, w2, s2, None, emap,
                                         w13.shape[0] if emap is None else emap.numel(), 5, 0, 32, 0, 0, -1,
-                                        None, None, None, None, limit, situ_beta, situ_linear_beta)
+                                        None, None, None, None, limit, situ_beta, situ_linear_beta, non_gated)
     # Reference fallback (VLLM_STRIX_MX_WMMA=0): per active expert, dequantise to the model dtype and run the
     # two GEMMs with the reference rounding points.
     out = torch.zeros((T, H), dtype=torch.float32, device=x.device)
@@ -819,26 +829,30 @@ def _moe_mxfp4(
         start += n
         tok = sel // top_k
         gu = x[tok] @ _mx_dequant(w13[e], s13[e], x.dtype).t()
-        g = gu[:, :I].float()
-        u = gu[:, I:].float()
-        if situ_beta > 0:
-            gf = situ_beta * torch.tanh(g / situ_beta) * torch.sigmoid(g)
-            uf = situ_linear_beta * torch.tanh(u / situ_linear_beta) if situ_linear_beta > 0 else u
-            a = (gf * uf * tw.view(-1)[sel].unsqueeze(1)).to(x.dtype)
-        elif limit < 0:
-            L = -limit
-            a = (torch.nn.functional.silu(g).clamp(max=L) * u.clamp(-L, L) * tw.view(-1)[sel].unsqueeze(1)).to(x.dtype)
+        if non_gated:
+            clamped = (limit * torch.tanh(gu.float() / limit)).to(x.dtype) if limit > 0 else gu
+            a = (torch.nn.functional.relu(clamped).square().float() * tw.view(-1)[sel].unsqueeze(1)).to(x.dtype)
         else:
-            if limit > 0:
-                u = u.clamp(-limit, limit)
-                g = g.clamp(max=limit)
-            a = (torch.nn.functional.silu(g) * u * tw.view(-1)[sel].unsqueeze(1)).to(x.dtype)
+            g = gu[:, :I].float()
+            u = gu[:, I:].float()
+            if situ_beta > 0:
+                gf = situ_beta * torch.tanh(g / situ_beta) * torch.sigmoid(g)
+                uf = situ_linear_beta * torch.tanh(u / situ_linear_beta) if situ_linear_beta > 0 else u
+                a = (gf * uf * tw.view(-1)[sel].unsqueeze(1)).to(x.dtype)
+            elif limit < 0:
+                L = -limit
+                a = (torch.nn.functional.silu(g).clamp(max=L) * u.clamp(-L, L) * tw.view(-1)[sel].unsqueeze(1)).to(x.dtype)
+            else:
+                if limit > 0:
+                    u = u.clamp(-limit, limit)
+                    g = g.clamp(max=limit)
+                a = (torch.nn.functional.silu(g) * u * tw.view(-1)[sel].unsqueeze(1)).to(x.dtype)
         out.index_add_(0, tok, (a @ _mx_dequant(w2[e], s2[e], x.dtype).t()).float())
     return out.to(x.dtype)
 
 
 def _moe_mxfp4_fake(x, topk_weights, topk_ids, w13, s13, w2, s2, expert_map, limit, situ_beta=0.0,
-                    situ_linear_beta=0.0):
+                    situ_linear_beta=0.0, non_gated=False):
     return torch.empty_like(x)
 
 
@@ -1150,12 +1164,12 @@ def _gemv_skinny(x: torch.Tensor, w: torch.Tensor, out_bf16: bool) -> torch.Tens
     x = x if x.stride(-1) == 1 else x.contiguous()
     w = w if w.stride(-1) == 1 else w.contiguous()
     splits = max(1, min(K // 256, -(-160 // N)))
-    partial = torch.empty((splits, M, N), dtype=torch.float32, device=x.device)
+    partial = None if splits == 1 else torch.empty((splits, M, N), dtype=torch.float32, device=x.device)
     out = torch.empty((M, N), dtype=torch.bfloat16 if out_bf16 else torch.float32, device=x.device)
     if M > 0:
         _C.gemv_skinny(x.data_ptr(), x.stride(0), x.dtype == torch.bfloat16, w.data_ptr(), w.dtype == torch.bfloat16,
-                       M, N, K, splits, partial.data_ptr(), out.data_ptr(), out.stride(0), out_bf16, _stream(),
-                       w.stride(0))
+                       M, N, K, splits, 0 if partial is None else partial.data_ptr(), out.data_ptr(), out.stride(0),
+                       out_bf16, _stream(), w.stride(0))
     return out
 
 
@@ -1164,6 +1178,33 @@ def _gemv_skinny_fake(x, w, out_bf16):
 
 
 direct_register_custom_op("gemv_skinny", _gemv_skinny, fake_impl=_gemv_skinny_fake, target_lib=strix_lib)
+
+
+def _gate_linear(x: torch.Tensor, w: torch.Tensor, out_bf16: bool) -> torch.Tensor:
+    """MoE router linear: vectorized strix::gemv_skinny for M <= 8, fast BF16/FP32 F.linear for prefill."""
+    M = x.shape[0]
+    if 0 < M <= SKINNY_MAX_M and w.dtype in (torch.bfloat16, torch.float32):
+        xin = x.float() if (w.dtype == torch.float32 and x.dtype != torch.float32) else x
+        if xin.dtype in (torch.bfloat16, torch.float32):
+            return _gemv_skinny(xin, w, out_bf16)
+    if (
+        not out_bf16
+        and x.dtype == torch.bfloat16
+        and w.dtype == torch.bfloat16
+        and os.environ.get("VLLM_STRIX_GATE_BF16_PREFILL", "1") == "0"
+    ):
+        return torch.mm(x, w.t(), out_dtype=torch.float32)
+    xin = x.to(w.dtype) if x.dtype != w.dtype else x
+    out = torch.nn.functional.linear(xin, w)
+    want = torch.bfloat16 if out_bf16 else torch.float32
+    return out if out.dtype == want else out.to(want)
+
+
+def _gate_linear_fake(x, w, out_bf16):
+    return torch.empty((x.shape[0], w.shape[0]), dtype=torch.bfloat16 if out_bf16 else torch.float32, device=x.device)
+
+
+direct_register_custom_op("gate_linear", _gate_linear, fake_impl=_gate_linear_fake, target_lib=strix_lib)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1612,3 +1653,38 @@ def _row_w4_ar_fake(x, w, scales, zeros, zmode, group, bias):
 
 
 direct_register_custom_op("row_w4_ar", _row_w4_ar, fake_impl=_row_w4_ar_fake, target_lib=strix_lib)
+
+
+def sparse_mqa_bf16_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    topk_length: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Native gfx1151 WMMA top-k sparse MQA (HEAD_DIM=256, BF16 Q and [K(256)|V(256)] KV)."""
+    s_q, h_q, d = q.shape
+    assert d == 256 and q.dtype == torch.bfloat16 and kv.dtype == torch.bfloat16
+    assert kv.shape[1] == 1 and kv.shape[2] == 512 and indices.shape[1] == 1
+    if out is None:
+        out = torch.empty((s_q, h_q, 256), dtype=q.dtype, device=q.device)
+    max_logits = torch.empty((s_q, h_q), dtype=torch.float32, device=q.device)
+    lse = torch.empty((s_q, h_q), dtype=torch.float32, device=q.device)
+    if s_q == 0:
+        return out, max_logits, lse
+    tl = None
+    if topk_length is not None:
+        tl = topk_length if (topk_length.dtype == torch.int32 and topk_length.is_contiguous()) else topk_length.to(torch.int32).contiguous()
+    idx = indices if (indices.dtype == torch.int32 and indices.stride(-1) == 1) else indices.to(torch.int32).contiguous()
+    _C.sparse_mqa_bf16(
+        q.data_ptr(), q.stride(0), q.stride(1),
+        kv.data_ptr(), kv.stride(0), kv.shape[0],
+        idx.data_ptr(), idx.stride(0),
+        _ptr(tl), idx.shape[2],
+        float(sm_scale), s_q, h_q,
+        out.data_ptr(), out.stride(0), out.stride(1),
+        max_logits.data_ptr(), lse.data_ptr(), lse.stride(0),
+        _stream(),
+    )
+    return out, max_logits, lse

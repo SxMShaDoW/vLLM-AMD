@@ -517,7 +517,7 @@ void bind(py::module_& m) {
          std::uintptr_t expert_map, int T, int top_k, std::uintptr_t w13, std::uintptr_t s13, std::uintptr_t w2,
          std::uintptr_t s2, std::uintptr_t inter, std::uintptr_t out, std::int64_t out_stride, int out_fmt, int I, int H,
          float limit, bool model_bf16, std::uintptr_t stream, std::uintptr_t down_part, float situ_beta,
-         float situ_linear_beta) {
+         float situ_linear_beta, bool non_gated) {
         MoeMx a;
         a.x = P<const std::uint16_t>(x);
         a.x_stride = x_stride;
@@ -542,15 +542,17 @@ void bind(py::module_& m) {
         a.situ_beta = situ_beta;
         a.situ_linear_beta = situ_linear_beta;
         a.model_bf16 = model_bf16;
+        a.non_gated = non_gated;
         moe_mxfp4(a, S(stream));
       },
-      "MXFP4 (E2M1 + E8M0/32) fused MoE decode: gate_up + clamped SwiGLU/SiTU-GLU + routing weight, down + combine.",
+      "MXFP4 (E2M1 + E8M0/32) fused MoE decode: gate_up + clamped SwiGLU/SiTU-GLU/clamped-ReLU2 + routing weight, down + combine.",
       pybind11::arg("x"), pybind11::arg("x_stride"), pybind11::arg("x_bf16"), pybind11::arg("topk_ids"),
       pybind11::arg("topk_w"), pybind11::arg("expert_map"), pybind11::arg("T"), pybind11::arg("top_k"),
       pybind11::arg("w13"), pybind11::arg("s13"), pybind11::arg("w2"), pybind11::arg("s2"), pybind11::arg("inter"),
       pybind11::arg("out"), pybind11::arg("out_stride"), pybind11::arg("out_fmt"), pybind11::arg("I"),
       pybind11::arg("H"), pybind11::arg("limit"), pybind11::arg("model_bf16"), pybind11::arg("stream"),
-      pybind11::arg("down_part") = 0, pybind11::arg("situ_beta") = 0.0f, pybind11::arg("situ_linear_beta") = 0.0f);
+      pybind11::arg("down_part") = 0, pybind11::arg("situ_beta") = 0.0f, pybind11::arg("situ_linear_beta") = 0.0f,
+      pybind11::arg("non_gated") = false);
   m.def("gemv_skinny", [](std::uintptr_t x, std::int64_t x_stride, bool x_bf16, std::uintptr_t w, bool w_bf16, int M,
                           int N, int K, int splits, std::uintptr_t partial, std::uintptr_t out, std::int64_t out_stride,
                           bool out_bf16, std::uintptr_t stream, std::int64_t ldw) {
@@ -612,6 +614,9 @@ void bind(py::module_& m) {
   m.def("swiglu_clamp", [](std::uintptr_t c1, std::uintptr_t inter, std::int64_t rows, int I, float limit, std::uintptr_t s) {
     swiglu_clamp(P<const std::uint16_t>(c1), P<std::uint16_t>(inter), rows, I, limit, S(s));
   });
+  m.def("clamped_relu2", [](std::uintptr_t c1, std::uintptr_t inter, std::int64_t rows, int I, float limit, std::uintptr_t s) {
+    clamped_relu2(P<const std::uint16_t>(c1), P<std::uint16_t>(inter), rows, I, limit, S(s));
+  });
   m.def("moe_combine_bf16", [](std::uintptr_t c3, std::uintptr_t out, int T, int top_k, int H, std::uintptr_t s) {
     moe_combine_bf16(P<const std::uint16_t>(c3), P<std::uint16_t>(out), T, top_k, H, S(s));
   });
@@ -667,6 +672,34 @@ void bind(py::module_& m) {
      pybind11::arg("num_splits"), pybind11::arg("out"), pybind11::arg("o_tok"), pybind11::arg("o_head"),
      pybind11::arg("lse"), pybind11::arg("lse_tok"), pybind11::arg("part_o"), pybind11::arg("part_m"),
      pybind11::arg("part_l"), pybind11::arg("stream"), pybind11::arg("rope_dim") = 64);
+  m.def("sparse_mqa_bf16", [](std::uintptr_t q, std::int64_t q_tok, std::int64_t q_head, std::uintptr_t kv,
+                              std::int64_t kv_stride, int num_kv, std::uintptr_t indices, std::int64_t idx_tok,
+                              std::uintptr_t topk_length, int index_topk, float scale, int T, int H,
+                              std::uintptr_t out, std::int64_t o_tok, std::int64_t o_head,
+                              std::uintptr_t max_logits, std::uintptr_t lse, std::int64_t lse_tok,
+                              std::uintptr_t stream) {
+    SparseMqa p;
+    p.q = P<const std::uint16_t>(q);
+    p.q_tok = q_tok;
+    p.q_head = q_head;
+    p.kv = P<const std::uint16_t>(kv);
+    p.kv_stride = kv_stride;
+    p.num_kv = num_kv;
+    p.indices = P<const std::int32_t>(indices);
+    p.idx_tok = idx_tok;
+    p.topk_length = P<const std::int32_t>(topk_length);
+    p.index_topk = index_topk;
+    p.scale = scale;
+    p.T = T;
+    p.H = H;
+    p.out = P<std::uint16_t>(out);
+    p.o_tok = o_tok;
+    p.o_head = o_head;
+    p.max_logits = P<float>(max_logits);
+    p.lse = P<float>(lse);
+    p.lse_tok = lse_tok;
+    sparse_mqa_bf16(p, S(stream));
+  });
   m.def("qsa_sparse_gqa_bf16", [](std::uintptr_t q, std::int64_t q_row, std::int64_t q_head,
                                   std::uintptr_t kc, std::int64_t k_block, std::int64_t k_tok, std::int64_t k_head,
                                   std::uintptr_t vc, std::int64_t v_block, std::int64_t v_tok, std::int64_t v_head,

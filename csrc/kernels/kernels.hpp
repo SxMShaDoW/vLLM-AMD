@@ -80,6 +80,7 @@ struct MoeMx {  // MXFP4 routed experts (DeepSeek-V4.1), see mxfp4.hip
   float situ_beta = 0.f;              // SiTU-GLU beta (ERNIE-5.5: 4.0; 0 = standard SwiGLU)
   float situ_linear_beta = 0.f;       // SiTU-GLU up soft-clip beta (ERNIE-5.5: 25.0; <=0 = none)
   bool model_bf16 = true;             // round projections/intermediate like the model dtype
+  bool non_gated = false;             // true = w1 [E][I][H/2] + clamped squared-ReLU (Mistral 5 NemoChonk)
 };
 
 struct MoeNvfp4 {  // NVFP4 (E2M1 + per-16 FP8-E4M3FN + per-expert f32 global scale), see nvfp4.hip
@@ -285,6 +286,7 @@ void w8_dequant(const std::uint8_t* w, int fmt, const float* scale, int smode, i
 void moe_w4(const MoeW4& a, hipStream_t s);
 void moe_mxfp4(const MoeMx& a, hipStream_t s);
 void swiglu_clamp(const std::uint16_t* c1, std::uint16_t* inter, std::int64_t rows, int I, float limit, hipStream_t s);
+void clamped_relu2(const std::uint16_t* c1, std::uint16_t* inter, std::int64_t rows, int I, float limit, hipStream_t s);
 void moe_combine_bf16(const std::uint16_t* c3, std::uint16_t* out, int T, int top_k, int H, hipStream_t s);
 void mhc_seam(const MhcSeam& a, hipStream_t s);
 void indexer_logits(const std::uint8_t* q, const std::uint8_t* cache, const float* w, const std::int32_t* ctx,
@@ -344,6 +346,27 @@ struct SparseMla {
   float* part_l = nullptr;
 };
 void sparse_mla_bf16(const SparseMla& p, hipStream_t s);
+
+// Top-k sparse MQA (HEAD_DIM=256, BF16 Q and [K(256)|V(256)] KV workspace) with gfx1151 WMMA (sparse_mla.hip).
+struct SparseMqa {
+  const std::uint16_t* q = nullptr;
+  std::int64_t q_tok = 0, q_head = 0;
+  const std::uint16_t* kv = nullptr;
+  std::int64_t kv_stride = 0;
+  int num_kv = 0;
+  const std::int32_t* indices = nullptr;
+  std::int64_t idx_tok = 0;
+  const std::int32_t* topk_length = nullptr;
+  int index_topk = 0;
+  float scale = 1.f;
+  int T = 0, H = 0;
+  std::uint16_t* out = nullptr;
+  std::int64_t o_tok = 0, o_head = 0;
+  float* max_logits = nullptr;
+  float* lse = nullptr;
+  std::int64_t lse_tok = 0;
+};
+void sparse_mqa_bf16(const SparseMqa& p, hipStream_t s);
 
 // Paged sparse GQA (HEAD_DIM=256, GROUP_SIZE<=16, BF16 Q/K/V) with gfx1151 WMMA (qsa_gqa.hip).
 struct QsaSparseGqa {
