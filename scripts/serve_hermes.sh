@@ -4,7 +4,7 @@
 # OpenAI API on 127.0.0.1:8080 (the port hermes-model-tunnel forwards to amd-halo:18090), 262K context,
 # prefix caching, Qwen3 tool calls, EAGLE3 k=1. Production Inkling must be down (held by the
 # inkling-pair-abl 99-hold drop-in while this runs).
-#   serve_hermes.sh up [w4|dwq|ds41|ds41-1214|hy4|glm53|glm53reap|qwen38|qwen4|qwen4bf16|qwen4abl|ernie55|ling31|ling31air|kimi31reap]
+#   serve_hermes.sh up [w4|dwq|ds41|ds41-1214|hy4|glm53|glm53reap|qwen38|qwen4|qwen4bf16|qwen4abl|glimmer15|ernie55|ling31|ling31air|kimi31reap]
 #   serve_hermes.sh down
 set -uo pipefail
 cd /home/caf/vllm-strix
@@ -28,6 +28,8 @@ LING31AIR=/home/caf/models/LingSante-3.1-air-VL-MXFP4
 LING31AIR_MTP=/home/caf/models/LingSante-3.1-air-VL-MXFP4-MTP
 KIMI31REAP=/home/caf/models/Kimi-K3.1-Pro-REAP80-q6
 KIMI31REAP_DSPARK=/home/caf/models/Kimi-K3.1-Pro-DSpark
+GLIMMER15=/home/caf/models/Muse-Glimmer-1.5-30B
+GLIMMER15_DFLASH2=/home/caf/models/Muse-Glimmer-1.5-30B-assistant
 NAME=qwen3-235b-a22b-strix
 LOGDIR=/home/caf/vllm-strix/bench/serve
 mkdir -p "$LOGDIR"
@@ -368,6 +370,24 @@ case "${1:-}" in
       KIMI31REAP_DSPARK_ADAPTIVE=${KIMI31REAP_DSPARK_ADAPTIVE:-false}
       [ "$KIMI31REAP_SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"dspark\",\"model\":\"$KIMI31REAP_DSPARK\",\"num_speculative_tokens\":$KIMI31REAP_SPEC_K,\"enable_adaptive_verification\":$KIMI31REAP_DSPARK_ADAPTIVE,\"attention_backend\":\"TRITON_ATTN\"}'"
       [ -n "${KIMI31REAP_EXTRA_ARGS:-}" ] && ARGS="$ARGS $KIMI31REAP_EXTRA_ARGS"
+    elif [ "$variant" = glimmer15 ]; then
+      NAME=${GLIMMER15_NAME:-muse-glimmer-1.5-30b-strix}
+      export VPY=/home/caf/vllm-main-venv/bin/python
+      export VLLM_STRIX_USB4_LOAD=${GLIMMER15_USB4_LOAD:-1}
+      export VLLM_STRIX_LOAD_CLONE=0
+      export PYTORCH_HIP_ALLOC_CONF=${GLIMMER15_HIP_ALLOC_CONF:-expandable_segments:True}
+      MODEL=$GLIMMER15
+      ARGS="--served-model-name $NAME --dtype bfloat16 --kv-cache-dtype ${GLIMMER15_KV_DTYPE:-bfloat16} \
+--max-model-len ${GLIMMER15_MAXLEN:-1048576} --max-num-seqs ${GLIMMER15_MAXSEQS:-16} --max-num-batched-tokens ${GLIMMER15_MNBT:-4096} \
+--kv-cache-memory-bytes ${GLIMMER15_KV_BYTES:-17179869184} \
+--limit-mm-per-prompt '{\"image\":${GLIMMER15_IMAGES:-16},\"video\":${GLIMMER15_VIDEOS:-2}}' --mm-encoder-tp-mode data --mm-encoder-attn-backend ${GLIMMER15_MM_ATTN:-TRITON_ATTN} \
+--safetensors-load-strategy ${GLIMMER15_LOAD_STRAT:-lazy} --generation-config auto \
+--enable-auto-tool-choice --tool-call-parser muse_glimmer --reasoning-parser muse_glimmer --distributed-timeout-seconds 7200"
+      GLIMMER15_SPEC_K=${GLIMMER15_SPEC_K:-15}
+      if [ "$GLIMMER15_SPEC_K" != 0 ] && [ -d "$GLIMMER15_DFLASH2" ]; then
+        ARGS="$ARGS --speculative-config '{\"method\":\"dflash\",\"model\":\"$GLIMMER15_DFLASH2\",\"num_speculative_tokens\":$GLIMMER15_SPEC_K}'"
+      fi
+      [ -n "${GLIMMER15_EXTRA_ARGS:-}" ] && ARGS="$ARGS $GLIMMER15_EXTRA_ARGS"
     else
       mount_ro "$AWQ" || { log "sshfs mount failed"; exit 1; }
       export VLLM_STRIX_MOE_SPLIT=1
@@ -406,5 +426,5 @@ case "${1:-}" in
     TAG=serve LOGDIR=$LOGDIR scripts/strix_pair.sh down
     log "stopped"
     ;;
-  *) echo "usage: $0 up [w4|dwq|ds41|ds41-1214|hy4|glm53|glm53reap|qwen38|qwen4|qwen4bf16|qwen4abl|ernie55|ling31|ling31air|kimi31reap] | down"; exit 2 ;;
+  *) echo "usage: $0 up [w4|dwq|ds41|ds41-1214|hy4|glm53|glm53reap|qwen38|qwen4|qwen4bf16|qwen4abl|glimmer15|ernie55|ling31|ling31air|kimi31reap] | down"; exit 2 ;;
 esac

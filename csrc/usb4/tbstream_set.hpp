@@ -69,13 +69,15 @@ class TbStreamSet {
   const StreamStats& stats() const { return stats_; }
 
   // Tunables (env: VLLM_STRIX_USB4_MIN_PART, VLLM_STRIX_USB4_SPIN_US, VLLM_STRIX_USB4_CRC,
-  //           VLLM_STRIX_USB4_THREAD_MIN, VLLM_STRIX_USB4_WEIGHTS).
+  //           VLLM_STRIX_USB4_THREAD_MIN, VLLM_STRIX_USB4_WEIGHTS, VLLM_STRIX_USB4_WORKER_CPUS).
   std::size_t min_part = 8192;  // smallest per-stream part when striping
   int spin_us = 2000;           // busy-poll this long without progress before falling to poll()
   bool crc = false;             // CRC-32C over every part's payload
   std::size_t thread_min = 32768;   // exchanges at least this big run one persistent worker per stream
   // Per-stream relative weights in rank-0 canonical stream order (all 1s = equal split).
   std::vector<std::uint32_t> weights;
+  // Optional CPU core IDs for extra stream worker threads (VLLM_STRIX_USB4_WORKER_CPUS=c0,c1,...).
+  std::vector<int> worker_cpus;
 
  private:
   struct Part;

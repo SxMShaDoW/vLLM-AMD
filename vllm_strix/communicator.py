@@ -99,6 +99,73 @@ def _discover_cable_first_devices() -> list[str]:
     return ordered if ordered else _DEFAULT_DEVICES.split(",")
 
 
+def _read_sysfs_text(path: str) -> str:
+    try:
+        with open(path) as f:
+            return f.readline().strip()
+    except OSError:
+        return ""
+
+
+def _leading_float(text: str) -> float:
+    parts = text.split()
+    if not parts:
+        return 0.0
+    try:
+        return float(parts[0])
+    except ValueError:
+        return 0.0
+
+
+def _probe_usb4_cable_health() -> list[dict]:
+    """Inspect active USB4 configfs cables via sysfs (adapted from Kirei #1498 usb4_sysfs).
+
+    Reports negotiated rx/tx Gbps, link mode (usb4 vs legacy tbt), and driver CLx state so
+    degraded TBT3 fallback (no RS-FEC) or half-rate cables surface loudly at startup.
+    """
+    cfg_root = "/sys/kernel/config/thunderbolt/stream"
+    sys_root = "/sys/bus/thunderbolt/devices"
+    results: list[dict] = []
+    try:
+        cables = sorted(d for d in os.listdir(cfg_root) if os.path.isdir(os.path.join(cfg_root, d)))
+    except OSError:
+        return results
+    for cable in cables:
+        xdomain = cable.split(".", 1)[0]  # e.g. "0-2.1" -> "0-2"
+        xdir = os.path.join(sys_root, xdomain)
+        rx_gbps = _leading_float(_read_sysfs_text(os.path.join(xdir, "rx_speed"))) * max(
+            1.0, _leading_float(_read_sysfs_text(os.path.join(xdir, "rx_lanes")))
+        )
+        tx_gbps = _leading_float(_read_sysfs_text(os.path.join(xdir, "tx_speed"))) * max(
+            1.0, _leading_float(_read_sysfs_text(os.path.join(xdir, "tx_lanes")))
+        )
+        gbps = min(rx_gbps, tx_gbps) if (rx_gbps > 0 and tx_gbps > 0) else max(rx_gbps, tx_gbps)
+        link_mode = "unknown"
+        if "-" in xdomain:
+            dom = xdomain.split("-", 1)[0]
+            router_dir = os.path.join(sys_root, f"{dom}-0")
+            try:
+                for entry in sorted(os.listdir(router_dir)):
+                    if entry.startswith("usb4_port"):
+                        lm = _read_sysfs_text(os.path.join(router_dir, entry, "link"))
+                        if lm:
+                            link_mode = lm
+                            break
+            except OSError:
+                pass
+        results.append(
+            {
+                "cable": cable,
+                "xdomain": xdomain,
+                "rx_gbps": rx_gbps,
+                "tx_gbps": tx_gbps,
+                "gbps": gbps,
+                "link": link_mode,
+            }
+        )
+    return results
+
+
 def _acquire(cpu_group: ProcessGroup, rank: int, global_ranks: tuple[int, ...]):
     from vllm_strix import _C
 
@@ -109,6 +176,27 @@ def _acquire(cpu_group: ProcessGroup, rank: int, global_ranks: tuple[int, ...]):
             return entry["ch"]
         env_devs = os.environ.get("VLLM_STRIX_USB4_DEVICES", "").strip()
         devices = [d.strip() for d in env_devs.split(",") if d.strip()] if env_devs else _discover_cable_first_devices()
+        link_info = _probe_usb4_cable_health()
+        if link_info:
+            clx = _read_sysfs_text("/sys/module/thunderbolt/parameters/clx") or "unknown"
+            summary = ", ".join(
+                f"{c['xdomain']}(link={c['link']}, rx={c['rx_gbps']:.0f}G, tx={c['tx_gbps']:.0f}G)"
+                for c in link_info
+            )
+            logger.info("USB4 link health (rank %d, clx=%s): %s", rank, clx, summary)
+            for c in link_info:
+                if c["link"] == "tbt":
+                    logger.warning(
+                        "USB4 cable %s negotiated legacy TBT3 mode (link=tbt, no RS-FEC) — "
+                        "high risk of mid-run RX CRC errors; replug cable to renegotiate native usb4",
+                        c["xdomain"],
+                    )
+                elif 0 < c["gbps"] < 35.0:
+                    logger.warning(
+                        "USB4 cable %s running degraded at %.0f Gb/s (expected 40 Gb/s)",
+                        c["xdomain"],
+                        c["gbps"],
+                    )
         capacity = _env_int("VLLM_STRIX_USB4_CAPACITY_MB", 64) << 20
         # 1. Open locally. Nothing is written yet.
         ch = _C.Channel(devices, rank, capacity, _env_int("VLLM_STRIX_USB4_OPEN_TIMEOUT_MS", 60000))

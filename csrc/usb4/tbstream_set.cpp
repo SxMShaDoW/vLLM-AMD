@@ -10,12 +10,17 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <nmmintrin.h>
+#endif
 
 namespace strix_usb4 {
 namespace {
@@ -64,10 +69,42 @@ bool crc_ready = [] {
   return true;
 }();
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("sse4.2")))
+std::uint32_t crc32c_hw(const std::uint8_t* p, std::size_t n, std::uint32_t crc) {
+  std::uint64_t c = static_cast<std::uint64_t>(~crc);
+  while (n >= 8) {
+    std::uint64_t v;
+    std::memcpy(&v, p, 8);
+    c = _mm_crc32_u64(c, v);
+    p += 8;
+    n -= 8;
+  }
+  std::uint32_t c32 = static_cast<std::uint32_t>(c);
+  if (n >= 4) {
+    std::uint32_t v;
+    std::memcpy(&v, p, 4);
+    c32 = _mm_crc32_u32(c32, v);
+    p += 4;
+    n -= 4;
+  }
+  while (n--) c32 = _mm_crc32_u8(c32, *p++);
+  return ~c32;
+}
+
+const bool kHasSse42Crc = [] {
+  __builtin_cpu_init();
+  return __builtin_cpu_supports("sse4.2") != 0;
+}();
+#endif
+
 }  // namespace
 
 std::uint32_t crc32c(const void* data, std::size_t n, std::uint32_t crc) {
   const auto* p = static_cast<const std::uint8_t*>(data);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (kHasSse42Crc) return crc32c_hw(p, n, crc);
+#endif
   crc = ~crc;
   while (n >= 8) {
     std::uint64_t v;
@@ -138,6 +175,22 @@ void TbStreamSet::init_tunables(std::size_t n_streams) {
       throw std::invalid_argument("strix_usb4: VLLM_STRIX_USB4_WEIGHTS length must match stream count");
     weights = std::move(parsed);
   }
+
+  worker_cpus.clear();
+  if (const char* cs = std::getenv("VLLM_STRIX_USB4_WORKER_CPUS"); cs && *cs) {
+    std::string_view list(cs);
+    for (;;) {
+      const auto comma = list.find(',');
+      const auto tok = list.substr(0, comma);
+      int cpu = -1;
+      const auto res = std::from_chars(tok.data(), tok.data() + tok.size(), cpu);
+      if (res.ec != std::errc{} || res.ptr != tok.data() + tok.size() || cpu < 0 || cpu >= CPU_SETSIZE)
+        throw std::invalid_argument(std::string("strix_usb4: invalid VLLM_STRIX_USB4_WORKER_CPUS: ") + cs);
+      worker_cpus.push_back(cpu);
+      if (comma == std::string_view::npos) break;
+      list.remove_prefix(comma + 1);
+    }
+  }
 }
 
 TbStreamSet::TbStreamSet(std::vector<std::string> paths, int rank, int open_timeout_ms)
@@ -180,15 +233,22 @@ void TbStreamSet::ensure_workers(std::size_t count) {
   if (workers_.size() >= count) return;
   workers_stop_.store(false, std::memory_order_relaxed);
   while (workers_.size() < count) {
+    const std::size_t worker_idx = workers_.size();
     auto w = std::make_unique<Worker>();
     Worker* wp = w.get();
-    wp->th = std::thread([this, wp] {
-      // Clear any single-core affinity inherited from the progress thread ONCE at startup.
-      cpu_set_t all;
-      CPU_ZERO(&all);
-      const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-      for (long c = 0; c < ncpu && c < CPU_SETSIZE; ++c) CPU_SET(c, &all);
-      pthread_setaffinity_np(pthread_self(), sizeof(all), &all);
+    wp->th = std::thread([this, wp, worker_idx] {
+      // Pin to the configured CPU if VLLM_STRIX_USB4_WORKER_CPUS is set; otherwise clear any
+      // single-core affinity inherited from the progress thread ONCE at startup.
+      cpu_set_t set;
+      CPU_ZERO(&set);
+      if (!worker_cpus.empty()) {
+        const int cpu = worker_cpus[worker_idx % worker_cpus.size()];
+        CPU_SET(static_cast<unsigned>(cpu), &set);
+      } else {
+        const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        for (long c = 0; c < ncpu && c < CPU_SETSIZE; ++c) CPU_SET(c, &set);
+      }
+      pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
       std::uint64_t last = 0;
       auto last_work = Clock::now();
       while (!workers_stop_.load(std::memory_order_acquire)) {

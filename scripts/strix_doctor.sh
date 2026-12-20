@@ -172,6 +172,41 @@ elif [ -d /sys/bus/pci/drivers/thunderbolt ]; then
   ok "USB4 NHI PCI runtime PM disabled (power/control=on)"
 fi
 
+# 4d. USB4 physical link mode (usb4 vs legacy tbt) & negotiated link rate (Kirei #1498 usb4_sysfs)
+if [ -d /sys/kernel/config/thunderbolt/stream ]; then
+  for cable_dir in /sys/kernel/config/thunderbolt/stream/*; do
+    [ -d "$cable_dir" ] || continue
+    cname=$(basename "$cable_dir")
+    xdom=${cname%%.*}
+    dom=${xdom%%-*}
+    xdir="/sys/bus/thunderbolt/devices/${xdom}"
+    rdir="/sys/bus/thunderbolt/devices/${dom}-0"
+    rx_spd=$(awk '{print $1}' "$xdir/rx_speed" 2>/dev/null || echo 0)
+    rx_ln=$(cat "$xdir/rx_lanes" 2>/dev/null || echo 1)
+    tx_spd=$(awk '{print $1}' "$xdir/tx_speed" 2>/dev/null || echo 0)
+    tx_ln=$(cat "$xdir/tx_lanes" 2>/dev/null || echo 1)
+    rx_g=$(awk -v s="${rx_spd:-0}" -v l="${rx_ln:-1}" 'BEGIN { printf "%.0f", s * l }')
+    tx_g=$(awk -v s="${tx_spd:-0}" -v l="${tx_ln:-1}" 'BEGIN { printf "%.0f", s * l }')
+    lmode="unknown"
+    for up in "$rdir"/usb4_port*; do
+      [ -r "$up/link" ] && { lmode=$(cat "$up/link" 2>/dev/null || echo unknown); break; }
+    done
+    if [ "$lmode" = "tbt" ]; then
+      fail "USB4 cable ${xdom}: legacy TBT3 mode (link=tbt, no RS-FEC, rx=${rx_g}G/tx=${tx_g}G) — replug to negotiate native usb4!"
+    elif [ "$rx_g" -lt 35 ] || [ "$tx_g" -lt 35 ]; then
+      warn "USB4 cable ${xdom}: degraded link rate rx=${rx_g}G / tx=${tx_g}G (link=${lmode}, expected 40G)"
+    else
+      ok "USB4 cable ${xdom}: link=${lmode}, rx=${rx_g} Gb/s, tx=${tx_g} Gb/s"
+    fi
+  done
+  clx=$(cat /sys/module/thunderbolt/parameters/clx 2>/dev/null || echo unknown)
+  if [ "$clx" = "Y" ] || [ "$clx" = "1" ]; then
+    warn "thunderbolt.clx=${clx} (USB4 low-power link states enabled; thunderbolt.clx=0 is recommended for lowest jitter)"
+  elif [ "$clx" != "unknown" ]; then
+    ok "thunderbolt.clx=${clx}"
+  fi
+fi
+
 # 5. Host firewall status for TCP 29500-29501
 if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active -q firewalld 2>/dev/null; then
   if firewall-cmd --query-port=29500-29501/tcp >/dev/null 2>&1; then
